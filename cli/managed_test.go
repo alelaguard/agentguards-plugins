@@ -234,9 +234,10 @@ func TestManagedInstallEnrollsAndRegistersBothAgents(t *testing.T) {
 		}
 	}
 
-	// Claude Code: the three guardrail events, pointing at the company copy; no usage events.
+	// Claude Code: the four guardrail events, pointing at the company copy; no usage events.
 	cl := commandsIn(readJSONFile(t, filepath.Join(m.claude, "managed-settings.d", "50-agentguards.json"))["hooks"])
-	if len(cl) != 3 || len(cl["UserPromptSubmit"]) != 1 || len(cl["PreToolUse"]) != 1 || len(cl["PostToolUse"]) != 1 {
+	if len(cl) != 4 || len(cl["UserPromptSubmit"]) != 1 || len(cl["PreToolUse"]) != 1 || len(cl["PostToolUse"]) != 1 ||
+		len(cl["PostToolUseFailure"]) != 1 {
 		t.Fatalf("claude hooks = %v", cl)
 	}
 	for _, cmds := range cl {
