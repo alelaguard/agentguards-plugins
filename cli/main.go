@@ -25,6 +25,11 @@ Usage:
   agentguards login       Sign in again and save a new key
   agentguards version     Print the version
 
+Company install (IT, for every user of a computer; run as root / Administrator):
+  agentguards install --managed --install-key agi_...   Enroll this laptop and add managed hooks
+  agentguards doctor --managed                          Check it (exit status for Intune / Jamf)
+  agentguards uninstall --managed                       Remove it
+
 Run "agentguards <command> -h" for a command's options.
 `
 
@@ -36,11 +41,23 @@ func main() {
 	var err error
 	switch os.Args[1] {
 	case "install":
-		err = cmdInstall(os.Args[2:], os.Stdout, os.Stdin)
+		if hasManagedFlag(os.Args[2:]) {
+			err = cmdInstallManaged(os.Args[2:], os.Stdout)
+		} else {
+			err = cmdInstall(os.Args[2:], os.Stdout, os.Stdin)
+		}
 	case "doctor":
-		err = cmdDoctor(os.Args[2:], os.Stdout)
+		if hasManagedFlag(os.Args[2:]) {
+			err = cmdDoctorManaged(os.Args[2:], os.Stdout)
+		} else {
+			err = cmdDoctor(os.Args[2:], os.Stdout)
+		}
 	case "uninstall":
-		err = cmdUninstall(os.Args[2:], os.Stdout, os.Stdin)
+		if hasManagedFlag(os.Args[2:]) {
+			err = cmdUninstallManaged(os.Args[2:], os.Stdout)
+		} else {
+			err = cmdUninstall(os.Args[2:], os.Stdout, os.Stdin)
+		}
 	case "login":
 		err = cmdLogin(os.Args[2:], os.Stdout)
 	case "version", "--version", "-v":

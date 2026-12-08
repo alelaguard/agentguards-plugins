@@ -62,10 +62,140 @@ for _stream in (sys.stdout, sys.stderr):
     except Exception:
         pass
 
-AGENTGUARDS_URL = os.getenv("AGENTGUARDS_URL", "https://prod.agentguards.co").rstrip("/")
+# --- Company install (Team rollout) -------------------------------------------------
+# A company's IT tool installs a copy of these hook scripts in a folder only an admin can
+# change, plus config.json with the server address, the laptop's key and the agents it
+# covers, and registers that copy as a managed hook the user can't turn off.
+#
+# * The copy running FROM that folder is "managed": it takes its settings from
+#   config.json only, never from environment variables, the plugin's settings or
+#   ~/.agentguards, so a user can't point it at another key or server, or switch
+#   fail-open on.
+# * This plugin, when also installed, steps aside for that agent, or every action would be
+#   checked (and billed) twice. It does so only while the company config is valid, lists
+#   this agent, and the agent's managed registration is in place: a half-removed company
+#   install must never leave the laptop silently unprotected.
+_AGENT_ID = "codex"
+_DEFAULT_URL = "https://prod.agentguards.co"
+
+
+def _company_dir() -> str:
+    if sys.platform == "darwin":
+        return "/Library/Application Support/AgentGuards"
+    if os.name == "nt":
+        return os.path.join(os.environ.get("ProgramFiles") or r"C:\Program Files", "AgentGuards")
+    return "/opt/agentguards"
+
+
+def _company_config() -> dict | None:
+    """config.json from the company folder, or None if absent or not usable."""
+    try:
+        with open(os.path.join(_company_dir(), "config.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    key = str(data.get("api_key") or "").strip()
+    url = str(data.get("url") or _DEFAULT_URL).strip().rstrip("/")
+    agents = data.get("agents")
+    if not key.startswith("ag_") or not url.startswith("https://") or not isinstance(agents, list):
+        return None
+    return {"api_key": key, "url": url, "agents": [str(a) for a in agents]}
+
+
+def _running_managed() -> bool:
+    """True when this script is the company's copy, inside the company folder."""
+    try:
+        here = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+        root = os.path.realpath(_company_dir())
+        return os.path.commonpath([here, root]) == root
+    except (ValueError, OSError):
+        return False
+
+
+_COMPANY = _company_config()
+_MANAGED = _running_managed()
+
+
+def _setting(name: str) -> str:
+    """An AGENTGUARDS_* setting. A managed copy reads only the company config: there,
+    the URL and key come from config.json and every other override stays unset."""
+    if _MANAGED:
+        field = {"AGENTGUARDS_URL": "url", "AGENTGUARDS_API_KEY": "api_key"}.get(name)
+        return str((_COMPANY or {}).get(field, "")) if field else ""
+    return os.getenv(name, "")
+
+
+# Proof that the agent really runs the company's copy. The registration file alone is not
+# enough: Claude Code ignores managed-settings files whenever an MDM profile, the Windows
+# registry policy or claude.ai server-managed settings deliver policy (it uses the first
+# source that has any), and Codex has discovery rules of its own. So the managed copy
+# touches this file when it runs, and the plugin steps aside only while it is recent.
+# Worst case: one event checked twice after a quiet day. Never: no copy checking at all.
+_SEEN_MAX_AGE = 24 * 3600
+_SEEN_REFRESH = 3600
+
+
+def _managed_seen_file() -> str:
+    return os.path.join(os.path.expanduser("~"), ".agentguards", f"managed-seen-{_AGENT_ID}")
+
+
+def _mark_managed_seen() -> None:
+    """Called by the managed copy on every event; writes at most once an hour."""
+    if not _MANAGED or not _COMPANY or _AGENT_ID not in _COMPANY["agents"]:
+        return
+    path = _managed_seen_file()
+    try:
+        if time.time() - os.path.getmtime(path) < _SEEN_REFRESH:
+            return
+    except OSError:
+        pass
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with open(path, "a", encoding="utf-8"):
+            pass
+        os.utime(path, None)
+    except OSError:
+        pass
+
+
+def _managed_seen_recently() -> bool:
+    try:
+        return time.time() - os.path.getmtime(_managed_seen_file()) < _SEEN_MAX_AGE
+    except OSError:
+        return False
+
+def _codex_managed_hooks_file() -> str:
+    if os.name == "nt":
+        base = os.environ.get("ProgramData") or r"C:\ProgramData"
+        return os.path.join(base, "OpenAI", "Codex", "hooks.json")
+    return "/etc/codex/hooks.json"
+
+
+def _company_takes_over() -> bool:
+    """True when this plugin copy should step aside for the company's managed copy: the
+    company config is valid and lists Codex, Codex's managed hooks file registers it, and
+    the managed copy has actually run lately."""
+    if _MANAGED or not _COMPANY or _AGENT_ID not in _COMPANY["agents"]:
+        return False
+    try:
+        with open(_codex_managed_hooks_file(), encoding="utf-8") as f:
+            registered = "agentguards" in f.read().lower()
+    except OSError:
+        return False
+    return registered and _managed_seen_recently()
+
+
+def _resolve_url() -> str:
+    """Unset or empty means the hosted service. A managed copy reads config.json."""
+    return (_setting("AGENTGUARDS_URL") or _DEFAULT_URL).rstrip("/")
+
+
+AGENTGUARDS_URL = _resolve_url()
 # This plugin's version, sent with every request ("codex/py/<version>") so the API
 # can tell an outdated plugin how to update. Must equal plugin.json (a test checks).
-_PLUGIN_VERSION = "0.2.26"
+_PLUGIN_VERSION = "0.2.27"
 
 # Per-session approval cache. A command reaching PostToolUse actually ran (= it
 # was approved), so we remember its binaries keyed by session_id and skip
@@ -96,6 +226,9 @@ def _installer_key() -> str:
 
 
 def _api_key() -> str:
+    if _MANAGED:
+        # A company's managed copy: only config.json, never the user's env or files.
+        return _setting("AGENTGUARDS_API_KEY").strip()
     key = os.getenv("AGENTGUARDS_API_KEY", "").strip()
     if key:
         return key
@@ -109,7 +242,7 @@ def _api_key() -> str:
 
 def _fail_open() -> bool:
     # Escape hatch for transient outages. Default is fail-CLOSED (block).
-    return os.getenv("AGENTGUARDS_FAIL_OPEN", "").strip().lower() in ("1", "true", "yes", "on")
+    return _setting("AGENTGUARDS_FAIL_OPEN").strip().lower() in ("1", "true", "yes", "on")
 
 
 class QuotaExceededError(Exception):
@@ -131,7 +264,7 @@ class ForbiddenError(Exception):
 
 
 def _truthy(name: str) -> bool:
-    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+    return _setting(name).strip().lower() in ("1", "true", "yes", "on")
 
 
 def _ssl_context():
@@ -151,7 +284,7 @@ def _ssl_context():
     * ``AGENTGUARDS_TLS_NO_VERIFY=true`` — no verification. Fine on a private subnet
       while evaluating; anything on the path can then read and alter the traffic.
     """
-    bundle = os.getenv("AGENTGUARDS_CA_BUNDLE", "").strip()
+    bundle = _setting("AGENTGUARDS_CA_BUNDLE").strip()
     if bundle:
         return ssl.create_default_context(cafile=os.path.expanduser(bundle))
     if _truthy("AGENTGUARDS_TLS_NO_VERIFY"):
@@ -179,7 +312,7 @@ def _missing_ca_bundle() -> str:
     directory` with no filename, which tells an operator who just pasted the console's
     setup snippet nothing at all about what to do.
     """
-    bundle = os.getenv("AGENTGUARDS_CA_BUNDLE", "").strip()
+    bundle = _setting("AGENTGUARDS_CA_BUNDLE").strip()
     if bundle and not os.path.exists(os.path.expanduser(bundle)):
         return bundle
     return ""
@@ -1941,6 +2074,12 @@ def handle_post_tool_use(event: dict) -> None:
 
 
 def main() -> None:
+    _mark_managed_seen()
+    if _company_takes_over():
+        # The company's managed copy handles this event. Read the event so the host's
+        # write doesn't fail, and exit without a word: no output = no decision here.
+        sys.stdin.read()
+        sys.exit(0)
     event_type = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
         event = json.loads(sys.stdin.read())
@@ -1957,7 +2096,10 @@ def main() -> None:
     if not _api_key():
         # Fail-closed: refuse until the token is configured.
         message = (
-            "AgentGuards is not configured: save your ag_ token to "
+            "AgentGuards: the company install has no usable configuration. Ask your IT "
+            "team to reinstall AgentGuards. The hook is fail-closed."
+            if _MANAGED
+            else "AgentGuards is not configured: save your ag_ token to "
             "~/.codex/agentguards_token (or set AGENTGUARDS_API_KEY). The hook is fail-closed."
         )
         if event_type == "PreToolUse":

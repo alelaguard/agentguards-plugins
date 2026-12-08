@@ -26,11 +26,16 @@ func apiBase() string {
 // postJSON sends body as JSON and decodes the response into out (if non-nil).
 // It returns the HTTP status so callers can read RFC 8628 errors from 400s.
 func postJSON(path string, body any, apiKey string, out any) (int, error) {
+	return postJSONTo(apiBase(), path, body, apiKey, out)
+}
+
+// postJSONTo is postJSON against a given server (a company install's config.json URL).
+func postJSONTo(base, path string, body any, apiKey string, out any) (int, error) {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return 0, err
 	}
-	req, err := http.NewRequest(http.MethodPost, apiBase()+path, bytes.NewReader(b))
+	req, err := http.NewRequest(http.MethodPost, base+path, bytes.NewReader(b))
 	if err != nil {
 		return 0, err
 	}
@@ -66,7 +71,12 @@ var keyClient = &http.Client{
 // account's checks settings), so a tool can run it on every refresh without
 // spending quota. "works", "rejected" (revoked or unknown) or "unknown".
 func keyStatus(apiKey string) string {
-	req, err := http.NewRequest(http.MethodGet, apiBase()+"/dashboard/checks", nil)
+	return keyStatusAt(apiBase(), apiKey)
+}
+
+// keyStatusAt is keyStatus against a given server.
+func keyStatusAt(base, apiKey string) string {
+	req, err := http.NewRequest(http.MethodGet, base+"/dashboard/checks", nil)
 	if err != nil {
 		return "unknown"
 	}

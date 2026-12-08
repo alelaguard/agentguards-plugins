@@ -212,6 +212,21 @@ def _remember_ids(new: list, tag: str, known: dict) -> None:
         pass
 
 
+def _action(name, inp) -> str:
+    """A tool call's identity for the loop counters: what it does, not how it was labelled.
+
+    Claude writes a fresh `description` for each call ("run 1 of 5", "run 2 of 5"), so
+    hashing the whole input never saw the same command twice. Leave labels out.
+    """
+    if isinstance(inp, dict):
+        inp = {k: v for k, v in inp.items() if k not in _LABEL_FIELDS}
+    return _h([name, inp])
+
+
+# Input fields that only describe a call; changing them doesn't change what it does.
+_LABEL_FIELDS = frozenset({"description"})
+
+
 # --- transcript reading ---------------------------------------------------------------
 
 def _new_loop() -> dict:
@@ -332,7 +347,7 @@ def _read_file(path: str, fstate: dict, sess: dict, acc: dict, main: bool) -> No
                 if b.get("name") in _SPAWN_TOOLS:
                     acc["subagents"] += 1
                 if len(pending) < _MAX_PENDING:
-                    pending[str(b.get("id"))] = _h([b.get("name"), b.get("input")])
+                    pending[str(b.get("id"))] = _action(b.get("name"), b.get("input"))
         usage, model = msg.get("usage"), msg.get("model")
         # Claude Code repeats a message's usage on each of its content blocks: counted
         # once, whether the repeats land in this report or a later one.

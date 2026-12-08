@@ -115,15 +115,159 @@ def _installer_key() -> str:
     return key if key.startswith("ag_") else ""
 
 
-AGENTGUARDS_URL = (os.getenv("AGENTGUARDS_URL") or "https://prod.agentguards.co").rstrip("/")
+# --- Company install (Team rollout) -------------------------------------------------
+# A company's IT tool installs a copy of these hook scripts in a folder only an admin can
+# change, plus config.json with the server address, the laptop's key and the agents it
+# covers, and registers that copy as a managed hook the user can't turn off.
+#
+# * The copy running FROM that folder is "managed": it takes its settings from
+#   config.json only, never from environment variables, the plugin's settings or
+#   ~/.agentguards, so a user can't point it at another key or server, or switch
+#   fail-open on.
+# * This plugin, when also installed, steps aside for that agent, or every action would be
+#   checked (and billed) twice. It does so only while the company config is valid, lists
+#   this agent, and the agent's managed registration is in place: a half-removed company
+#   install must never leave the laptop silently unprotected.
+_AGENT_ID = "claude-code"
+_DEFAULT_URL = "https://prod.agentguards.co"
+
+
+def _company_dir() -> str:
+    if sys.platform == "darwin":
+        return "/Library/Application Support/AgentGuards"
+    if os.name == "nt":
+        return os.path.join(os.environ.get("ProgramFiles") or r"C:\Program Files", "AgentGuards")
+    return "/opt/agentguards"
+
+
+def _company_config() -> dict | None:
+    """config.json from the company folder, or None if absent or not usable."""
+    try:
+        with open(os.path.join(_company_dir(), "config.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    key = str(data.get("api_key") or "").strip()
+    url = str(data.get("url") or _DEFAULT_URL).strip().rstrip("/")
+    agents = data.get("agents")
+    if not key.startswith("ag_") or not url.startswith("https://") or not isinstance(agents, list):
+        return None
+    return {"api_key": key, "url": url, "agents": [str(a) for a in agents]}
+
+
+def _running_managed() -> bool:
+    """True when this script is the company's copy, inside the company folder."""
+    try:
+        here = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+        root = os.path.realpath(_company_dir())
+        return os.path.commonpath([here, root]) == root
+    except (ValueError, OSError):
+        return False
+
+
+_COMPANY = _company_config()
+_MANAGED = _running_managed()
+
+
+def _setting(name: str) -> str:
+    """An AGENTGUARDS_* setting. A managed copy reads only the company config: there,
+    the URL and key come from config.json and every other override stays unset."""
+    if _MANAGED:
+        field = {"AGENTGUARDS_URL": "url", "AGENTGUARDS_API_KEY": "api_key"}.get(name)
+        return str((_COMPANY or {}).get(field, "")) if field else ""
+    return os.getenv(name, "")
+
+
+# Proof that the agent really runs the company's copy. The registration file alone is not
+# enough: Claude Code ignores managed-settings files whenever an MDM profile, the Windows
+# registry policy or claude.ai server-managed settings deliver policy (it uses the first
+# source that has any), and Codex has discovery rules of its own. So the managed copy
+# touches this file when it runs, and the plugin steps aside only while it is recent.
+# Worst case: one event checked twice after a quiet day. Never: no copy checking at all.
+_SEEN_MAX_AGE = 24 * 3600
+_SEEN_REFRESH = 3600
+
+
+def _managed_seen_file() -> str:
+    return os.path.join(os.path.expanduser("~"), ".agentguards", f"managed-seen-{_AGENT_ID}")
+
+
+def _mark_managed_seen() -> None:
+    """Called by the managed copy on every event; writes at most once an hour."""
+    if not _MANAGED or not _COMPANY or _AGENT_ID not in _COMPANY["agents"]:
+        return
+    path = _managed_seen_file()
+    try:
+        if time.time() - os.path.getmtime(path) < _SEEN_REFRESH:
+            return
+    except OSError:
+        pass
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with open(path, "a", encoding="utf-8"):
+            pass
+        os.utime(path, None)
+    except OSError:
+        pass
+
+
+def _managed_seen_recently() -> bool:
+    try:
+        return time.time() - os.path.getmtime(_managed_seen_file()) < _SEEN_MAX_AGE
+    except OSError:
+        return False
+
+# The file the company install adds to Claude Code's managed settings (managed-settings.d
+# is merged into managed-settings.json, so the company's own file is never touched).
+_MANAGED_SETTINGS_FILE = "50-agentguards.json"
+
+
+def _claude_managed_dir() -> str:
+    if sys.platform == "darwin":
+        return "/Library/Application Support/ClaudeCode"
+    if os.name == "nt":
+        return os.path.join(os.environ.get("ProgramFiles") or r"C:\Program Files", "ClaudeCode")
+    return "/etc/claude-code"
+
+
+def _company_takes_over() -> bool:
+    """True when this plugin copy should step aside for the company's managed copy: the
+    company config is valid and lists Claude Code, its managed registration is in place,
+    and the managed copy has actually run lately."""
+    if _MANAGED or not _COMPANY or _AGENT_ID not in _COMPANY["agents"]:
+        return False
+    registered = os.path.isfile(
+        os.path.join(_claude_managed_dir(), "managed-settings.d", _MANAGED_SETTINGS_FILE)
+    )
+    return registered and _managed_seen_recently()
+
+
+def _resolve_url() -> str:
+    """Unset or empty means the hosted service. A managed copy reads config.json."""
+    return (_setting("AGENTGUARDS_URL") or _DEFAULT_URL).rstrip("/")
+
+
+AGENTGUARDS_URL = _resolve_url()
 # This plugin's version, sent with every request ("claude-code/py/<version>") so the API
 # can tell an outdated plugin how to update. Must equal plugin.json (a test checks).
-_PLUGIN_VERSION = "0.2.41"
-AGENTGUARDS_API_KEY = (
-    os.getenv("AGENTGUARDS_API_KEY")
-    or os.getenv("CLAUDE_PLUGIN_OPTION_AGENTGUARDS_API_KEY")
-    or _installer_key()
-)
+_PLUGIN_VERSION = "0.2.43"
+
+
+def _resolve_api_key() -> str:
+    """A company's managed copy: only config.json. Otherwise the env var, then the
+    plugin's configured option, then the installer's saved key."""
+    if _MANAGED:
+        return _setting("AGENTGUARDS_API_KEY")
+    return (
+        os.getenv("AGENTGUARDS_API_KEY")
+        or os.getenv("CLAUDE_PLUGIN_OPTION_AGENTGUARDS_API_KEY")
+        or _installer_key()
+    )
+
+
+AGENTGUARDS_API_KEY = _resolve_api_key()
 
 # Per-session approval cache: binaries the user has ALREADY been asked about and
 # approved, so we don't re-ask for them later in the same session.
@@ -172,7 +316,7 @@ class ForbiddenError(Exception):
 
 
 def _truthy(name: str) -> bool:
-    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+    return _setting(name).strip().lower() in ("1", "true", "yes", "on")
 
 
 def _ssl_context():
@@ -192,7 +336,7 @@ def _ssl_context():
       subnet you control while evaluating; it does mean anything on the path can read
       and alter the traffic, including the prompts being screened.
     """
-    bundle = os.getenv("AGENTGUARDS_CA_BUNDLE", "").strip()
+    bundle = _setting("AGENTGUARDS_CA_BUNDLE").strip()
     if bundle:
         return ssl.create_default_context(cafile=os.path.expanduser(bundle))
     if _truthy("AGENTGUARDS_TLS_NO_VERIFY"):
@@ -220,7 +364,7 @@ def _missing_ca_bundle() -> str:
     directory` with no filename, which tells an operator who just pasted the console's
     setup snippet nothing at all about what to do.
     """
-    bundle = os.getenv("AGENTGUARDS_CA_BUNDLE", "").strip()
+    bundle = _setting("AGENTGUARDS_CA_BUNDLE").strip()
     if bundle and not os.path.exists(os.path.expanduser(bundle)):
         return bundle
     return ""
@@ -478,7 +622,7 @@ def _unconfigured_allow(what: str) -> None:
 def _fail_open() -> bool:
     # Escape hatch: when the service is unreachable, AGENTGUARDS_FAIL_OPEN=true
     # restores the old allow-on-error behavior. Default is fail-CLOSED (block).
-    return os.getenv("AGENTGUARDS_FAIL_OPEN", "").strip().lower() in ("1", "true", "yes", "on")
+    return _setting("AGENTGUARDS_FAIL_OPEN").strip().lower() in ("1", "true", "yes", "on")
 
 
 # Commands that run ANOTHER command. Naming them is what stops `sudo curl` and
@@ -1500,6 +1644,12 @@ def handle_usage(event_type: str, event: dict) -> None:
 
 
 def main() -> None:
+    _mark_managed_seen()
+    if _company_takes_over():
+        # The company's managed copy handles this event. Read the event so the host's
+        # write doesn't fail, and exit without a word: no output = no decision here.
+        sys.stdin.read()
+        sys.exit(0)
     event_type = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
         event = json.loads(sys.stdin.read())
@@ -1535,10 +1685,18 @@ def main() -> None:
         #                      can tell the user.
         #   PreToolUse       — the permissionDecisionReason field.
         message = (
-            "AgentGuards: no API key configured — guardrails are OFF for this message. "
-            'Set AGENTGUARDS_API_KEY (in your shell profile, the "AgentGuards API key" '
-            'option on the plugin\'s Configure screen, or the ~/.claude/settings.json "env" '
-            "block) to turn them on. Tell the user this: they are not protected."
+            (
+                "AgentGuards: the company install has no usable configuration — guardrails "
+                "are OFF for this message. Ask your IT team to reinstall AgentGuards. Tell "
+                "the user this: they are not protected."
+            )
+            if _MANAGED
+            else (
+                "AgentGuards: no API key configured — guardrails are OFF for this message. "
+                'Set AGENTGUARDS_API_KEY (in your shell profile, the "AgentGuards API key" '
+                'option on the plugin\'s Configure screen, or the ~/.claude/settings.json "env" '
+                "block) to turn them on. Tell the user this: they are not protected."
+            )
         )
         print(message, file=sys.stderr)  # debug log, for anyone tailing it
         if event_type == "PreToolUse":

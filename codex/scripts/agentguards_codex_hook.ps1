@@ -119,7 +119,7 @@ function Test-Truthy([string]$Value) {
     if ($null -eq $Value) { return $false }
     return @('1', 'true', 'yes', 'on') -ccontains $Value.Trim().ToLowerInvariant()
 }
-function Test-FailOpen { return (Test-Truthy $env:AGENTGUARDS_FAIL_OPEN) }
+function Test-FailOpen { return (Test-Truthy (Get-Setting 'AGENTGUARDS_FAIL_OPEN')) }
 
 function Get-InstallerKey {
     try {
@@ -132,6 +132,115 @@ function Get-InstallerKey {
         if ($key.StartsWith('ag_', [System.StringComparison]::Ordinal)) { return $key }
     } catch { }
     return ''
+}
+
+# --- Company install (Team rollout) -----------------------------------------------------
+# Mirrors the Python hooks. A company's IT tool installs a copy of these scripts in a
+# folder only an admin can change, plus config.json (url, api_key, agents). The copy
+# running FROM that folder is "managed": it reads its settings from config.json only,
+# never from environment variables, plugin settings or ~/.agentguards. Each hook decides
+# separately (outside this core) whether its plugin copy steps aside for the managed one.
+$script:DefaultUrl = 'https://prod.agentguards.co'
+
+function Get-CompanyDir {
+    if ($IsMacOS) { return '/Library/Application Support/AgentGuards' }
+    if ($IsLinux) { return '/opt/agentguards' }
+    $pf = $env:ProgramFiles
+    if ([string]::IsNullOrEmpty($pf)) { $pf = 'C:\Program Files' }
+    return (Join-Path $pf 'AgentGuards')
+}
+
+# config.json from the company folder as a hashtable, or $null if absent or not usable.
+function Get-CompanyConfig {
+    try {
+        $path = Join-Path (Get-CompanyDir) 'config.json'
+        if (-not (Test-Path -LiteralPath $path)) { return $null }
+        $data = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        if (-not (Test-IsObject $data)) { return $null }
+        $key = Get-Prop $data 'api_key' ''
+        if ($null -eq $key) { $key = '' }
+        $key = ([string]$key).Trim()
+        $url = Get-Prop $data 'url' ''
+        if ([string]::IsNullOrEmpty([string]$url)) { $url = $script:DefaultUrl }
+        $url = ([string]$url).Trim().TrimEnd('/')
+        $agents = Get-Prop $data 'agents'
+        if (-not $key.StartsWith('ag_', [System.StringComparison]::Ordinal)) { return $null }
+        if (-not $url.StartsWith('https://', [System.StringComparison]::Ordinal)) { return $null }
+        if (-not (Test-IsList $agents)) { return $null }
+        return @{ api_key = $key; url = $url; agents = @($agents | ForEach-Object { [string]$_ }) }
+    } catch { return $null }
+}
+
+# True when this script is the company's copy, inside the company folder.
+function Test-RunningManaged([string]$ScriptDir) {
+    try {
+        if ([string]::IsNullOrEmpty($ScriptDir)) { return $false }
+        $sep = [System.IO.Path]::DirectorySeparatorChar
+        $here = [System.IO.Path]::GetFullPath($ScriptDir).TrimEnd($sep)
+        $root = [System.IO.Path]::GetFullPath((Get-CompanyDir)).TrimEnd($sep)
+        $cmp = [System.StringComparison]::Ordinal
+        if (-not ($IsMacOS -or $IsLinux)) { $cmp = [System.StringComparison]::OrdinalIgnoreCase }
+        return ($here.Equals($root, $cmp) -or $here.StartsWith($root + $sep, $cmp))
+    } catch { return $false }
+}
+
+$script:Company = Get-CompanyConfig
+$script:Managed = Test-RunningManaged $PSScriptRoot
+
+# An AGENTGUARDS_* setting. A managed copy reads only the company config: there, the URL
+# and key come from config.json and every other override stays unset.
+function Get-Setting([string]$Name) {
+    if ($script:Managed) {
+        if ($null -eq $script:Company) { return '' }
+        if ($Name -ceq 'AGENTGUARDS_URL') { return $script:Company.url }
+        if ($Name -ceq 'AGENTGUARDS_API_KEY') { return $script:Company.api_key }
+        return ''
+    }
+    $v = [Environment]::GetEnvironmentVariable($Name)
+    if ($null -eq $v) { return '' }
+    return $v
+}
+
+# Unset or empty means the hosted service. A managed copy reads config.json.
+function Get-ResolvedUrl {
+    $u = Get-Setting 'AGENTGUARDS_URL'
+    if ([string]::IsNullOrEmpty($u)) { $u = $script:DefaultUrl }
+    return $u.TrimEnd('/')
+}
+
+# Proof that the agent really runs the company's copy (see the Python hooks): the managed
+# copy touches ~/.agentguards/managed-seen-<agent> when it runs, at most once an hour, and
+# a plugin copy steps aside only while that file is under a day old.
+function Get-ManagedSeenFile([string]$AgentId) {
+    return (Join-Path (Join-Path (Get-HomeDir) '.agentguards') ('managed-seen-' + $AgentId))
+}
+
+function Set-ManagedSeen([string]$AgentId) {
+    try {
+        if (-not $script:Managed -or $null -eq $script:Company) { return }
+        if (-not ($script:Company.agents -ccontains $AgentId)) { return }
+        $path = Get-ManagedSeenFile $AgentId
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $age = ([DateTime]::UtcNow - [System.IO.File]::GetLastWriteTimeUtc($path)).TotalSeconds
+            if ($age -lt 3600) { return }
+        }
+        $dir = Split-Path -Parent $path
+        if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            [System.IO.File]::SetLastWriteTimeUtc($path, [DateTime]::UtcNow)
+        } else {
+            [System.IO.File]::WriteAllText($path, '')
+        }
+    } catch { }
+}
+
+function Test-ManagedSeenRecently([string]$AgentId) {
+    try {
+        $path = Get-ManagedSeenFile $AgentId
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+        $age = ([DateTime]::UtcNow - [System.IO.File]::GetLastWriteTimeUtc($path)).TotalSeconds
+        return ($age -lt 86400)
+    } catch { return $false }
 }
 
 # --- HTTP ------------------------------------------------------------------------------
@@ -152,7 +261,7 @@ function Initialize-Tls {
     try {
         [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls11
     } catch { }
-    $bundle = $env:AGENTGUARDS_CA_BUNDLE
+    $bundle = Get-Setting 'AGENTGUARDS_CA_BUNDLE'
     if (-not [string]::IsNullOrWhiteSpace($bundle)) {
         $expanded = [Environment]::ExpandEnvironmentVariables($bundle.Trim())
         if ($expanded.StartsWith('~')) { $expanded = (Get-HomeDir) + $expanded.Substring(1) }
@@ -164,7 +273,7 @@ function Initialize-Tls {
         }.GetNewClosure()
         return
     }
-    if (Test-Truthy $env:AGENTGUARDS_TLS_NO_VERIFY) {
+    if (Test-Truthy (Get-Setting 'AGENTGUARDS_TLS_NO_VERIFY')) {
         [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
     }
 }
@@ -232,7 +341,7 @@ function Get-Inner($Err) {
 
 # Mirrors _unreachable_remedy.
 function Get-UnreachableRemedy($Err) {
-    $bundle = $env:AGENTGUARDS_CA_BUNDLE
+    $bundle = Get-Setting 'AGENTGUARDS_CA_BUNDLE'
     if (-not [string]::IsNullOrWhiteSpace($bundle)) {
         $bundle = $bundle.Trim()
         $expanded = [Environment]::ExpandEnvironmentVariables($bundle)
@@ -511,15 +620,15 @@ function Read-Event {
 # --- Codex-specific ---------------------------------------------------------------------
 
 # This plugin's version (must equal plugin.json; a test checks), sent as codex/ps1/<version>.
-$PluginVersion = '0.2.26'
+$PluginVersion = '0.2.27'
 $script:ClientName = 'codex/ps1/' + $PluginVersion
-# os.getenv(name, default): the default applies only when UNSET, as in the Python hook.
-$script:AgentGuardsUrl = $env:AGENTGUARDS_URL
-if ($null -eq $script:AgentGuardsUrl) { $script:AgentGuardsUrl = 'https://prod.agentguards.co' }
-$script:AgentGuardsUrl = $script:AgentGuardsUrl.TrimEnd('/')
+# (_setting(...) or default), as in the Python hook: unset or EMPTY means the default.
+$script:AgentGuardsUrl = Get-ResolvedUrl
 $script:ApprovalsPath = Join-Path (Join-Path (Get-HomeDir) '.codex') 'agentguards_session_approvals.json'
 
 function Get-ApiKey {
+    # A company's managed copy: only config.json, never the user's env or files.
+    if ($script:Managed) { return (Get-Setting 'AGENTGUARDS_API_KEY').Trim() }
     $key = $env:AGENTGUARDS_API_KEY
     if ($null -ne $key) { $key = $key.Trim() }
     if (-not [string]::IsNullOrEmpty($key)) { return $key }
@@ -530,6 +639,28 @@ function Get-ApiKey {
         if ($token.Length -gt 0) { return $token }
     }
     return (Get-InstallerKey)
+}
+
+function Get-CodexManagedHooksFile {
+    if ($IsMacOS -or $IsLinux) { return '/etc/codex/hooks.json' }
+    $base = $env:ProgramData
+    if ([string]::IsNullOrEmpty($base)) { $base = 'C:\ProgramData' }
+    return (Join-Path (Join-Path (Join-Path $base 'OpenAI') 'Codex') 'hooks.json')
+}
+
+# True when this plugin copy should step aside for the company's managed copy: the
+# company config is valid, lists Codex, Codex's managed hooks file registers it, and the
+# managed copy has actually run lately.
+function Test-CompanyTakesOver {
+    if ($script:Managed -or $null -eq $script:Company) { return $false }
+    if (-not ($script:Company.agents -ccontains 'codex')) { return $false }
+    try {
+        $file = Get-CodexManagedHooksFile
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $false }
+        $text = [System.IO.File]::ReadAllText($file, [System.Text.Encoding]::UTF8)
+        if (-not $text.ToLowerInvariant().Contains('agentguards')) { return $false }
+    } catch { return $false }
+    return (Test-ManagedSeenRecently 'codex')
 }
 $script:ApiKey = Get-ApiKey
 
@@ -1841,12 +1972,18 @@ function Invoke-PostToolUse($Evt) {
 
 function Invoke-Main([string]$EventType) {
     $evt = Read-Event
+    Set-ManagedSeen 'codex'
+    # The company's managed copy handles this event: no output = no decision here.
+    if (Test-CompanyTakesOver) { Exit-Continue }
     if ($null -eq $evt) { Exit-Continue }
     if ($EventType -ceq 'PostToolUse') { Invoke-PostToolUse $evt }
     # Runs while the user is already being asked; a missing key defers, not blocks.
     if ($EventType -ceq 'PermissionRequest') { Invoke-PermissionRequest $evt }
     if ([string]::IsNullOrEmpty($script:ApiKey)) {
         $message = 'AgentGuards is not configured: save your ag_ token to ~/.codex/agentguards_token (or set AGENTGUARDS_API_KEY). The hook is fail-closed.'
+        if ($script:Managed) {
+            $message = 'AgentGuards: the company install has no usable configuration. Ask your IT team to reinstall AgentGuards. The hook is fail-closed.'
+        }
         if ($EventType -ceq 'PreToolUse') { Exit-Deny $message }
         Exit-BlockPrompt $message
     }
