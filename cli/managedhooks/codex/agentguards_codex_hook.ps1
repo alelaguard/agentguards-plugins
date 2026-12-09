@@ -620,7 +620,7 @@ function Read-Event {
 # --- Codex-specific ---------------------------------------------------------------------
 
 # This plugin's version (must equal plugin.json; a test checks), sent as codex/ps1/<version>.
-$PluginVersion = '0.2.27'
+$PluginVersion = '0.2.28'
 $script:ClientName = 'codex/ps1/' + $PluginVersion
 # (_setting(...) or default), as in the Python hook: unset or EMPTY means the default.
 $script:AgentGuardsUrl = Get-ResolvedUrl
@@ -872,7 +872,11 @@ function Get-Statements([string]$Command) {
             if (($i + 1) -lt $n -and (($c -ceq '&' -and $s[$i + 1] -ceq '&') -or ($c -ceq '|' -and $s[$i + 1] -ceq '|'))) {
                 & $endStatement; $i += 2; continue
             }
-            if ($c -ceq '|') { & $endPart; $i++; continue }
+            if ($c -ceq '|' -and -not ($i -gt 0 -and $s[$i - 1] -ceq '>')) {
+                & $endPart; $i++
+                if ($i -lt $n -and $s[$i] -ceq '&') { $i++ }  # |& pipes stderr too
+                continue
+            }
             $isAmpSep = $false
             if ($c -ceq '&') {
                 $prevRedir = $i -gt 0 -and ($s[$i - 1] -ceq '<' -or $s[$i - 1] -ceq '>')
@@ -1133,24 +1137,42 @@ function Get-FetchMetadata($Evt) {
 }
 
 # --- downloaded files (mirrors the Python hook's section of the same name) -----------------
-# When a web command finishes, the files it wrote are scanned; a flagged one is
-# QUARANTINED: the original moves to ~/.agentguards/quarantine/ and the file is rewritten
-# with the cleaned page or a withheld notice, so every later read gets the safe version.
+# When a web command finishes (PostToolUse runs after a non-zero exit too), the files it
+# wrote are scanned; a flagged one is QUARANTINED: the original moves to
+# ~/.agentguards/quarantine/ and the file is rewritten with the cleaned page or a withheld
+# notice. For appends only the command's own bytes are scanned and cut. A file is changed
+# only when it is certain the command wrote it and a copy was kept. Hardened in 0.2.28.
 
 $script:QuarantineDir = Join-Path (Join-Path (Get-HomeDir) '.agentguards') 'quarantine'
 $QuarantineShown = '~/.agentguards/quarantine/'
 $DownloadHalf = 512 * 1024
-$MaxDownloads = 5
+$MaxDownloads = 10
+$MaxListing = 5000
 $FreshSeconds = 120
+$FreshSlack = 10
+$script:StateDir = Join-Path (Join-Path (Get-HomeDir) '.agentguards') 'pending'
 $NotFiles = @('', '-', '/dev/null', '/dev/stdout', '/dev/stderr')
 $BinaryMagic = @(
     [byte[]](0x1f, 0x8b), [byte[]](0x50, 0x4b, 0x03, 0x04), [byte[]](0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00),
     [byte[]](0x42, 0x5a, 0x68), [byte[]](0x28, 0xb5, 0x2f, 0xfd), [byte[]](0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c),
     [byte[]](0x89, 0x50, 0x4e, 0x47), [byte[]](0xff, 0xd8, 0xff), [byte[]](0x47, 0x49, 0x46, 0x38),
     [byte[]](0x7f, 0x45, 0x4c, 0x46), [byte[]](0xcf, 0xfa, 0xed, 0xfe), [byte[]](0xca, 0xfe, 0xba, 0xbe),
-    [byte[]](0x00, 0x61, 0x73, 0x6d), [byte[]](0x4d, 0x5a))
+    [byte[]](0x00, 0x61, 0x73, 0x6d), [byte[]](0x4d, 0x5a), [byte[]](0x25, 0x50, 0x44, 0x46, 0x2d),
+    [byte[]](0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0x00),
+    [byte[]](0x21, 0x3c, 0x61, 0x72, 0x63, 0x68, 0x3e, 0x0a), [byte[]](0x52, 0x61, 0x72, 0x21, 0x1a, 0x07),
+    [byte[]](0x4f, 0x67, 0x67, 0x53), [byte[]](0x66, 0x4c, 0x61, 0x43),
+    [byte[]](0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1), [byte[]](0x77, 0x4f, 0x46, 0x46),
+    [byte[]](0x77, 0x4f, 0x46, 0x32), [byte[]](0x1a, 0x45, 0xdf, 0xa3), [byte[]](0xed, 0xab, 0xee, 0xdb),
+    [byte[]](0x49, 0x44, 0x33), [byte[]](0x52, 0x49, 0x46, 0x46))
 $PersonalDataChecks = @('presidio', 'pii_detection')
-$RedirectPattern = '^(?:1|&)?>>?(.*)$'
+$RedirectOpPattern = '^(\d*|&)(>>?)\|?$'
+$AssignPattern = '(?s)^([A-Za-z_][A-Za-z0-9_]*)=(.*)$'
+# $NAME, ${NAME}, and PowerShell's $env:NAME.
+$VarPattern = '\$(?:(?i:env):([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))'
+$AgDirPattern = '\.(a[A-Za-z0-9_*?\[\]!-]*)((?:[\\/][^\s''";|&)<>]*)?)'
+$TreeReadPattern = '(?:^|[\s;&|(`])(?:find|rg|ag|ack|tar|zip|7z|rsync)(?=$|[\s;&|)])|\s-[A-Za-z]*[rR][A-Za-z]*(?=$|\s)|\s--recursive\b|\s--include\b'
+$CdPattern = '(?:^|[\s;&|(`])(?:cd|pushd)(?=$|\s)'
+$GlobPattern = '[*?\[]'
 $CurlShortValue = 'AbcCdDeEFHKmoPQrtTuUwxXyYz'
 $CurlLongValue = @('--header', '--data', '--data-raw', '--data-binary', '--data-urlencode', '--data-ascii',
     '--json', '--form', '--form-string', '--referer', '--user', '--proxy', '--user-agent',
@@ -1166,6 +1188,7 @@ $WgetLongValue = @('--header', '--user-agent', '--referer', '--post-data', '--po
     '--exclude-directories', '--include-directories', '--base', '--bind-address',
     '--load-cookies', '--save-cookies', '--method', '--body-data', '--body-file',
     '--ca-certificate', '--certificate', '--private-key')
+$CdWords = @('cd', 'pushd', 'set-location', 'sl', 'push-location', 'chdir')
 $script:DownloadNote = ''
 
 function Get-EventCwd($Evt) {
@@ -1184,9 +1207,11 @@ function Join-CommandPath([string]$A, [string]$B) {
     try { return [System.IO.Path]::Combine($A, $B) } catch { return "$A/$B" }
 }
 
+$HomePrefixPattern = '^(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE)(?=$|[\\/])'
+
 function Resolve-CommandPath([string]$Cwd, [string]$Path) {
-    # ~/x, ~\x, $HOME\x, $env:USERPROFILE\x (mirrors _HOME_PREFIX_RE).
-    $hm = [regex]::Match($Path, '^(?:~|\$HOME|\$env:USERPROFILE)(?=$|[\\/])', 'IgnoreCase')
+    # ~/x, ~\x, $HOME\x, ${HOME}/x, $env:USERPROFILE\x (mirrors _HOME_PREFIX_RE).
+    $hm = [regex]::Match($Path, $HomePrefixPattern, 'IgnoreCase')
     if ($hm.Success) { $Path = (Get-HomeDir) + $Path.Substring($hm.Length) }
     try { $full = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($Cwd, $Path)) } catch { return $null }
     # os.path.normpath drops a trailing separator; GetFullPath keeps it.
@@ -1197,12 +1222,14 @@ function Resolve-CommandPath([string]$Cwd, [string]$Path) {
     return $full
 }
 
-# Shell words with quotes removed (mirrors _words).
+# Shell words with quotes removed; an unquoted redirection operator is a word of its own
+# (`x>out` is x, >, out). Mirrors _words.
 function Get-Words([string]$Text) {
     $words = [System.Collections.Generic.List[string]]::new()
     $cur = [System.Text.StringBuilder]::new()
-    $quote = ''; $has = $false
-    foreach ($c in $Text.ToCharArray()) {
+    $quote = ''; $has = $false; $i = 0; $n = $Text.Length
+    while ($i -lt $n) {
+        $c = $Text[$i]
         if ($quote -ne '') {
             if ([string]$c -ceq $quote) { $quote = '' } else { [void]$cur.Append($c) }
         } elseif ($c -ceq "'" -or $c -ceq '"') {
@@ -1210,9 +1237,21 @@ function Get-Words([string]$Text) {
         } elseif ([char]::IsWhiteSpace($c)) {
             if ($cur.Length -gt 0 -or $has) { $words.Add($cur.ToString()) }
             [void]$cur.Clear(); $has = $false
+        } elseif ($c -ceq '>') {
+            $prefix = $cur.ToString()
+            if ($has -or -not ($prefix -cmatch '^(\d*|&)$')) {
+                if ($cur.Length -gt 0 -or $has) { $words.Add($prefix) }
+                $prefix = ''
+            }
+            $op = $prefix + '>'
+            if (($i + 1) -lt $n -and $Text[$i + 1] -ceq '>') { $op += '>'; $i++ }
+            if (($i + 1) -lt $n -and $Text[$i + 1] -ceq '|') { $op += '|'; $i++ }
+            $words.Add($op)
+            [void]$cur.Clear(); $has = $false
         } else {
             [void]$cur.Append($c)
         }
+        $i++
     }
     if ($cur.Length -gt 0 -or $has) { $words.Add($cur.ToString()) }
     return , $words.ToArray()
@@ -1242,7 +1281,7 @@ function Get-CurlOutputs($ArgList) {
     $args2 = @($ArgList)
     $outputs = [System.Collections.Generic.List[string]]::new()
     $urls = [System.Collections.Generic.List[string]]::new()
-    $outdir = ''; $remote = $false; $j = 0
+    $outdir = ''; $remote = $false; $headerName = $false; $j = 0
     while ($j -lt $args2.Count) {
         $tok = [string]$args2[$j]
         $nxt = ''
@@ -1252,16 +1291,17 @@ function Get-CurlOutputs($ArgList) {
         elseif ($tok -ceq '--output-dir') { $outdir = $nxt; $j++ }
         elseif ($tok.StartsWith('--output-dir=')) { $outdir = $tok.Substring(13) }
         elseif ($tok -ceq '--remote-name' -or $tok -ceq '--remote-name-all') { $remote = $true }
+        elseif ($tok -ceq '--remote-header-name') { $headerName = $true }
         elseif ($tok -ceq '--url') { $urls.Add($nxt); $j++ }
         elseif ($tok.StartsWith('--url=')) { $urls.Add($tok.Substring(6)) }
         elseif ($tok.StartsWith('--')) {
             if (-not $tok.Contains('=') -and ($CurlLongValue -ccontains $tok)) { $j++ }
         }
         elseif ($tok -cmatch '^-[A-Za-z]') {
-            # A short-flag cluster: -sSLo page.html, -opage.html, -sLO, -XPOST.
             for ($k = 1; $k -lt $tok.Length; $k++) {
                 $ch = $tok[$k]
                 if ($ch -ceq 'O') { $remote = $true }
+                elseif ($ch -ceq 'J') { $headerName = $true }
                 elseif ($CurlShortValue.IndexOf($ch) -ge 0) {
                     $value = $tok.Substring($k + 1)
                     if ($value.Length -eq 0) { $value = $nxt; $j++ }
@@ -1283,14 +1323,17 @@ function Get-CurlOutputs($ArgList) {
         if ($outdir.Length -eq 0 -or $rooted -or ($NotFiles -ccontains $o)) { $result.Add($o) }
         else { $result.Add((Join-CommandPath $outdir $o)) }
     }
-    return , $result.ToArray()
+    # The folder to scan when the server names the file (-OJ), else $null.
+    $folder = $null
+    if ($remote -and $headerName) { $folder = $outdir; if ($folder.Length -eq 0) { $folder = '.' } }
+    return @{ Files = $result.ToArray(); Folder = $folder }
 }
 
 # wget's output files, and whether they are default names (wget then writes name.1 ...).
 function Get-WgetOutputs($ArgList) {
     $args2 = @($ArgList)
     $urls = [System.Collections.Generic.List[string]]::new()
-    $prefix = ''; $document = $null; $j = 0
+    $prefix = ''; $document = $null; $serverNames = $false; $j = 0
     while ($j -lt $args2.Count) {
         $tok = [string]$args2[$j]
         $nxt = ''
@@ -1299,6 +1342,7 @@ function Get-WgetOutputs($ArgList) {
         elseif ($tok -ceq '--directory-prefix') { $prefix = $nxt; $j++ }
         elseif ($tok.StartsWith('--output-document=')) { $document = $tok.Substring(18) }
         elseif ($tok.StartsWith('--directory-prefix=')) { $prefix = $tok.Substring(19) }
+        elseif ($tok -ceq '--content-disposition' -or $tok -ceq '--trust-server-names') { $serverNames = $true }
         elseif ($tok.StartsWith('--')) {
             if (-not $tok.Contains('=') -and ($WgetLongValue -ccontains $tok)) { $j++ }
         }
@@ -1317,27 +1361,31 @@ function Get-WgetOutputs($ArgList) {
         elseif (Test-DownloadUrl $tok) { $urls.Add($tok) }
         $j++
     }
-    if ($null -ne $document) { return @{ Files = [string[]]@($document); Numbered = $false } }
+    if ($null -ne $document) { return @{ Files = [string[]]@($document); Numbered = $false; Folder = $null } }
     $files = [System.Collections.Generic.List[string]]::new()
     foreach ($u in $urls) {
         $nm = Get-UrlFileName $u $true
         if ($nm.Length -eq 0) { $nm = 'index.html' }
         if ($prefix.Length -eq 0) { $files.Add($nm) } else { $files.Add((Join-CommandPath $prefix $nm)) }
     }
-    return @{ Files = $files.ToArray(); Numbered = $true }
+    $folder = $null
+    if ($serverNames) { $folder = $prefix; if ($folder.Length -eq 0) { $folder = '.' } }
+    return @{ Files = $files.ToArray(); Numbered = $true; Folder = $folder }
 }
 
 # PowerShell file writers taking the path as their first positional argument, and their
 # value-taking options. Mirrors _PS_WRITERS / _PS_PATH_OPTIONS / _PS_VALUE_OPTIONS.
 $PsWriters = @('out-file', 'set-content', 'add-content', 'sc', 'ac')
+$PsAppenders = @('add-content', 'ac')
 $PsPathOptions = @('-filepath', '-path', '-literalpath')
 $PsValueOptions = @('-encoding', '-width', '-value', '-inputobject', '-stream', '-delimiter')
 $DownloadFilePattern = '\.DownloadFile\(\s*[''"][^''"]*[''"]\s*,\s*[''"]([^''"]+)[''"]'
 
-# Files a PowerShell fetch writes (mirrors _powershell_outputs).
+# @(file, append) pairs a PowerShell fetch writes (mirrors _powershell_outputs).
 function Get-PowerShellOutputs([string]$Part, $Words, $Names) {
     $w = @($Words); $nm = @($Names)
     $outputs = [System.Collections.Generic.List[string]]::new()
+    $writerOut = [System.Collections.Generic.List[string]]::new()
     for ($i = 0; $i -lt $w.Count; $i++) {
         $low = ([string]$w[$i]).ToLowerInvariant()
         if (($low -ceq '-outfile' -or $low -ceq '-destination') -and ($i + 1) -lt $w.Count) { $outputs.Add([string]$w[$i + 1]) }
@@ -1349,74 +1397,246 @@ function Get-PowerShellOutputs([string]$Part, $Words, $Names) {
             $low = ([string]$w[$j]).ToLowerInvariant()
             $pathOpt = $false
             foreach ($o in $PsPathOptions) { if ($low.StartsWith($o + ':')) { $pathOpt = $true } }
-            if (($PsPathOptions -ccontains $low) -and ($j + 1) -lt $w.Count) { $outputs.Add([string]$w[$j + 1]); $positional = ''; $j++ }
-            elseif ($pathOpt) { $outputs.Add(([string]$w[$j]).Split([char]':', 2)[1]); $positional = '' }
+            if (($PsPathOptions -ccontains $low) -and ($j + 1) -lt $w.Count) { $writerOut.Add([string]$w[$j + 1]); $positional = ''; $j++ }
+            elseif ($pathOpt) { $writerOut.Add(([string]$w[$j]).Split([char]':', 2)[1]); $positional = '' }
             elseif ($PsValueOptions -ccontains $low) { $j++ }
             elseif (-not $low.StartsWith('-') -and $null -eq $positional) { $positional = [string]$w[$j] }
             $j++
         }
-        if ($positional) { $outputs.Add($positional) }
+        if ($positional) { $writerOut.Add($positional) }
+    }
+    $append = $false
+    if ($nm.Count -gt 0) {
+        if ($PsAppenders -ccontains [string]$nm[0]) { $append = $true }
+        elseif ([string]$nm[0] -ceq 'out-file') { foreach ($x in $w) { if (([string]$x).ToLowerInvariant() -ceq '-append') { $append = $true } } }
     }
     foreach ($m in [regex]::Matches($Part, $DownloadFilePattern, 'IgnoreCase')) { $outputs.Add($m.Groups[1].Value) }
-    return , $outputs.ToArray()
+    $pairs = [System.Collections.Generic.List[object]]::new()
+    foreach ($o in $outputs) { $pairs.Add(@($o, $false)) }
+    foreach ($o in $writerOut) { $pairs.Add(@($o, $append)) }
+    return , $pairs.ToArray()
 }
 
-# (path, numbered) for each file the fetching statements of the command may write.
-# Returns a list of @{ Path; Numbered }. Mirrors _download_targets.
+# The command inside ( ... ), { ... or after a loop / if keyword; backslash-newline
+# continuations joined. Mirrors _unwrap.
+function Get-Unwrapped([string]$Part) {
+    $p = ($Part -creplace '\\\r?\n', ' ').Trim()
+    $p = $p -creplace '^(?:(?:do|then|else|if|elif|while|until|!)\s+)+', ''
+    if ($p.StartsWith('(') -and -not $p.StartsWith('((')) { $p = $p.Substring(1) }
+    elseif ($p.StartsWith('{') -and ($p.Length -eq 1 -or [char]::IsWhiteSpace($p[1]))) { $p = $p.Substring(1) }
+    if ($p.EndsWith(')') -and ($p.Split(')').Count - 1) -gt ($p.Split('(').Count - 1)) { $p = $p.Substring(0, $p.Length - 1) }
+    return $p.Trim()
+}
+
+# A web command, also inside ( ... ) / { ... } or after a line continuation. Mirrors _fetches.
+function Test-Fetches([string]$Command) {
+    if (Test-WebCommand $Command) { return $true }
+    foreach ($statement in (Get-Statements $Command)) {
+        foreach ($p in $statement) { if (Test-WebPart (Get-Unwrapped $p)) { return $true } }
+    }
+    return $false
+}
+
+# $NAME / ${NAME} from the command's earlier assignments, then the environment; $null when
+# unknown. Mirrors _expand.
+function Expand-CommandWord([string]$Word, $EnvMap) {
+    if ($Word.Contains('$(') -or $Word.Contains('`')) { return $null }
+    $hm = [regex]::Match($Word, $HomePrefixPattern, 'IgnoreCase')
+    if ($hm.Success) { $Word = (Get-HomeDir) + $Word.Substring($hm.Length) }
+    $sb = [System.Text.StringBuilder]::new(); $last = 0; $unknown = $false
+    foreach ($m in [regex]::Matches($Word, $VarPattern)) {
+        [void]$sb.Append($Word.Substring($last, $m.Index - $last))
+        $name = $m.Groups[1].Value
+        if (-not $m.Groups[1].Success) { $name = $m.Groups[2].Value }
+        if (-not $m.Groups[1].Success -and -not $m.Groups[2].Success) { $name = $m.Groups[3].Value }
+        if ($EnvMap.ContainsKey($name)) { $value = $EnvMap[$name] }
+        else {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($null -eq $value -and $name -ceq 'HOME') { $value = Get-HomeDir }
+        }
+        if ($null -eq $value) { $unknown = $true } else { [void]$sb.Append([string]$value) }
+        $last = $m.Index + $m.Length
+    }
+    [void]$sb.Append($Word.Substring($last))
+    $out = $sb.ToString()
+    if ($unknown -or $out.Contains('$')) { return $null }
+    return $out
+}
+
+# What the fetching statements of the command may write: a list of @{ Kind ('file' or
+# 'dir'); Path; Numbered; Append }. Mirrors _download_targets.
 function Get-DownloadTargets([string]$Command, [string]$Cwd) {
     $found = [System.Collections.Generic.List[object]]::new()
     $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $envMap = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
+    $envMap['PWD'] = $Cwd
+    $saved = [System.Collections.Generic.List[object]]::new()  # cwd / variables outside each ( ... )
     foreach ($statement in (Get-Statements $Command)) {
-        $isWeb = $false
-        foreach ($p in $statement) { if (Test-WebPart $p) { $isWeb = $true; break } }
-        if (-not $isWeb) { continue }
-        foreach ($part in $statement) {
-            $words = Get-Words (($part -split "`n", 2)[0])
-            $names = @($words | ForEach-Object { Get-BinaryName (($_ -split '/')[-1]) })
-            $outputs = [System.Collections.Generic.List[object]]::new()
-            for ($i = 0; $i -lt $words.Count; $i++) {
-                $m = [regex]::Match($words[$i], $RedirectPattern)
-                if ($m.Success -and -not $m.Groups[1].Value.StartsWith('&')) {
-                    $target = $m.Groups[1].Value
-                    if ($target.Length -eq 0) { $target = ''; if (($i + 1) -lt $words.Count) { $target = $words[$i + 1] } }
-                    $outputs.Add(@($target, $false))
-                }
-            }
-            $binaries = @(Get-CommandBinaries $part | ForEach-Object { Get-BinaryName $_ })
-            foreach ($o in (Get-PowerShellOutputs $part $words $names)) { $outputs.Add(@($o, $false)) }
-            $tee = [array]::IndexOf([string[]]$names, 'tee')
-            if (($binaries -ccontains 'tee') -and $tee -ge 0) {
-                for ($j = $tee + 1; $j -lt $words.Count; $j++) { if (-not $words[$j].StartsWith('-')) { $outputs.Add(@($words[$j], $false)) } }
-            }
-            $curl = [array]::IndexOf([string[]]$names, 'curl')
-            if (($binaries -ccontains 'curl') -and $curl -ge 0) {
-                $rest = @(); if (($curl + 1) -lt $words.Count) { $rest = $words[($curl + 1)..($words.Count - 1)] }
-                foreach ($o in (Get-CurlOutputs $rest)) { $outputs.Add(@($o, $false)) }
-            }
-            $wget = [array]::IndexOf([string[]]$names, 'wget')
-            if (($binaries -ccontains 'wget') -and $wget -ge 0) {
-                $rest = @(); if (($wget + 1) -lt $words.Count) { $rest = $words[($wget + 1)..($words.Count - 1)] }
-                $w = Get-WgetOutputs $rest
-                foreach ($f in $w.Files) { $outputs.Add(@($f, $w.Numbered)) }
-            }
-            foreach ($o in $outputs) {
-                $out = [string]$o[0]
-                if (($NotFiles -ccontains $out) -or ($out -match $RedirectPattern)) { continue }
-                $path = Resolve-CommandPath $Cwd $out
-                if ($null -eq $path) { continue }
-                $key = "$path`0$($o[1])"
-                if ($seen.Add($key)) { $found.Add(@{ Path = $path; Numbered = [bool]$o[1] }) }
-            }
+        $head = $statement[0].Trim(); $tail = $statement[$statement.Count - 1].Trim()
+        $opens = $head.StartsWith('(') -and -not $head.StartsWith('((')
+        if ($opens -and $statement.Count -eq 1) { $tail = $tail.Substring(1) }
+        $closes = $tail.EndsWith(')') -and ($tail.Split(')').Count - 1) -gt ($tail.Split('(').Count - 1)
+        if ($opens -and -not $closes) {
+            $copy = [System.Collections.Generic.Dictionary[string, object]]::new($envMap, [System.StringComparer]::Ordinal)
+            $saved.Add(@($Cwd, $copy))
+        }
+        $r = Add-StatementTargets $statement $Cwd $envMap $found $seen
+        $Cwd = $r[0]
+        if ($closes -and -not $opens -and $saved.Count -gt 0) {
+            $last = $saved[$saved.Count - 1]; $saved.RemoveAt($saved.Count - 1)
+            $Cwd = $last[0]; $envMap = $last[1]
         }
     }
     return , $found
 }
 
-# The files the command actually wrote (mirrors _written_downloads).
-function Get-WrittenDownloads([string]$Command, [string]$Cwd) {
-    $now = Get-NowSeconds
-    $written = [System.Collections.Generic.List[string]]::new()
-    foreach ($t in (Get-DownloadTargets $Command $Cwd)) {
+# One statement of Get-DownloadTargets; returns @(cwd). Mirrors _statement_targets.
+function Add-StatementTargets($Statement, [string]$Cwd, $EnvMap, $Found, $Seen) {
+    $parts = @(foreach ($p in $Statement) { Get-Unwrapped $p })
+    $first = [string[]]@()
+    if ($parts.Count -gt 0) { $first = Get-Words (($parts[0] -split "`n", 2)[0]) }
+    if ($parts.Count -eq 1 -and $first.Count -gt 0) {
+        if ($CdWords -ccontains $first[0].ToLowerInvariant()) {
+            $t = '~'
+            if ($first.Count -gt 1) { $t = $first[1] }
+            $value = Expand-CommandWord $t $EnvMap
+            if ($null -ne $value -and $value -cne '-') {
+                $r = Resolve-CommandPath $Cwd $value
+                if ($null -ne $r) { $Cwd = $r; $EnvMap['PWD'] = $Cwd }
+            }
+            return , @($Cwd)
+        }
+        $names = $first
+        if (@('export', 'local', 'declare', 'readonly') -ccontains $first[0]) { $names = @($first | Select-Object -Skip 1) }
+        $isAssign = $names.Count -gt 0
+        foreach ($w in $names) { if (-not ([string]$w -cmatch $AssignPattern)) { $isAssign = $false; break } }
+        if ($isAssign) {
+            foreach ($w in $names) {
+                $m = [regex]::Match([string]$w, $AssignPattern)
+                $EnvMap[$m.Groups[1].Value] = Expand-CommandWord $m.Groups[2].Value $EnvMap
+            }
+            return , @($Cwd)
+        }
+    }
+    $isWeb = $false
+    foreach ($p in $parts) { if (Test-WebPart $p) { $isWeb = $true; break } }
+    if (-not $isWeb) { return , @($Cwd) }
+    foreach ($part in $parts) {
+        $words = Get-Words (($part -split "`n", 2)[0])
+        if ($part.Contains('$(') -and $words.Count -gt 0 -and $words[$words.Count - 1].EndsWith(')') -and -not $words[$words.Count - 1].Contains('(')) {
+            $lw = $words[$words.Count - 1]
+            $words[$words.Count - 1] = $lw.Substring(0, $lw.Length - 1)  # `$(curl ... -o x.html)`: the paren closes the $(
+        }
+        $names = @($words | ForEach-Object { Get-BinaryName (($_ -split '/')[-1]) })
+        $outputs = [System.Collections.Generic.List[object]]::new()
+        $folders = [System.Collections.Generic.List[string]]::new()
+        for ($i = 0; $i -lt $words.Count; $i++) {
+            $m = [regex]::Match($words[$i], $RedirectOpPattern)
+            if ($m.Success -and @('', '1', '&') -ccontains $m.Groups[1].Value -and ($i + 1) -lt $words.Count) {
+                $outputs.Add(@($words[$i + 1], $false, ($m.Groups[2].Value -ceq '>>')))
+            }
+        }
+        $binaries = @(Get-CommandBinaries $part | ForEach-Object { Get-BinaryName $_ })
+        foreach ($po in (Get-PowerShellOutputs $part $words $names)) { $outputs.Add(@($po[0], $false, [bool]$po[1])) }
+        $tee = [array]::IndexOf([string[]]$names, 'tee')
+        if (($binaries -ccontains 'tee') -and $tee -ge 0) {
+            $teeArgs = [System.Collections.Generic.List[string]]::new()
+            for ($j = $tee + 1; $j -lt $words.Count; $j++) {
+                if ($words[$j] -cmatch $RedirectOpPattern) { break }
+                $teeArgs.Add($words[$j])
+            }
+            $append = $false
+            foreach ($a in $teeArgs) { if ($a -ceq '--append' -or $a -cmatch '^-[A-Za-z]*a[A-Za-z]*$') { $append = $true } }
+            foreach ($a in $teeArgs) { if (-not $a.StartsWith('-')) { $outputs.Add(@($a, $false, $append)) } }
+        }
+        $curl = [array]::IndexOf([string[]]$names, 'curl')
+        if (($binaries -ccontains 'curl') -and $curl -ge 0) {
+            $rest = @(); if (($curl + 1) -lt $words.Count) { $rest = $words[($curl + 1)..($words.Count - 1)] }
+            $c = Get-CurlOutputs $rest
+            foreach ($o in $c.Files) { $outputs.Add(@($o, $false, $false)) }
+            if ($null -ne $c.Folder) { $folders.Add($c.Folder) }
+        }
+        $wget = [array]::IndexOf([string[]]$names, 'wget')
+        if (($binaries -ccontains 'wget') -and $wget -ge 0) {
+            $rest = @(); if (($wget + 1) -lt $words.Count) { $rest = $words[($wget + 1)..($words.Count - 1)] }
+            $w = Get-WgetOutputs $rest
+            foreach ($f in $w.Files) { $outputs.Add(@($f, $w.Numbered, $false)) }
+            if ($null -ne $w.Folder) { $folders.Add($w.Folder) }
+        }
+        foreach ($o in $outputs) {
+            $out = [string]$o[0]
+            if (($NotFiles -ccontains $out) -or ($out -cmatch $RedirectOpPattern)) { continue }
+            $value = Expand-CommandWord $out $EnvMap
+            if ($null -eq $value) {
+                # A name only the shell knows: look at what the command created in its folder.
+                $head = ($out -split '[$`]', 2)[0]
+                $folder = $head.Substring(0, [Math]::Max($head.LastIndexOf('/'), $head.LastIndexOf('\')) + 1)
+                if ($folder.Length -eq 0) { $folder = '.' }
+                $folders.Add($folder)
+                continue
+            }
+            if ($NotFiles -ccontains $value) { continue }
+            $path = Resolve-CommandPath $Cwd $value
+            if ($null -eq $path) { continue }
+            if ($Seen.Add("file`0$path`0$($o[1])`0$($o[2])")) { $Found.Add(@{ Kind = 'file'; Path = $path; Numbered = [bool]$o[1]; Append = [bool]$o[2] }) }
+        }
+        foreach ($folder in $folders) {
+            $value = Expand-CommandWord $folder $EnvMap
+            if ($null -eq $value) { $value = '.' }
+            $path = Resolve-CommandPath $Cwd $value
+            if ($null -eq $path) { continue }
+            if ($Seen.Add("dir`0$path`0False`0False")) { $Found.Add(@{ Kind = 'dir'; Path = $path; Numbered = $false; Append = $false }) }
+        }
+    }
+    return , @($Cwd)
+}
+
+# Milliseconds since the epoch: a file changed at or after this was written by the command -
+# when PreToolUse recorded it starting. Mirrors _fresh_since.
+function Get-FreshSince($State) {
+    if ($null -ne $State -and $null -ne $State.Started) {
+        $s = $State.Started
+        if (($s -is [int] -or $s -is [long]) -and $s -gt 0) { return [long]$s - $FreshSlack * 1000 }
+    }
+    return [long][Math]::Floor(((Get-NowSeconds) - $FreshSeconds) * 1000)
+}
+
+# When a regular file last changed (later of last write and creation), in ms; $null if absent.
+function Get-ChangedMs([string]$Path) {
+    try {
+        if (-not [System.IO.File]::Exists($Path)) { return $null }
+        $w = [System.IO.File]::GetLastWriteTimeUtc($Path)
+        $c = [System.IO.File]::GetCreationTimeUtc($Path)
+        if ($c -gt $w) { $w = $c }
+        return [long][Math]::Floor(($w - [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)).TotalMilliseconds)
+    } catch { return $null }
+}
+
+# SHA-256 of the first min(size, 4 KiB) bytes: changed = the file was replaced. Mirrors _head_hash.
+function Get-HeadHash([string]$Path, [long]$Size) {
+    try {
+        $fs = [System.IO.File]::OpenRead($Path)
+        try { $bytes = Read-FileBytes $fs ([Math]::Min([Math]::Max($Size, 0), 4096)) } finally { $fs.Dispose() }
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        return (($sha.ComputeHash([byte[]]$bytes) | ForEach-Object { $_.ToString('x2') }) -join '')
+    } catch { return '' }
+}
+
+function Test-SizeRecord($V) {
+    $a = @($V)
+    if ($null -eq $V -or $a.Count -ne 2) { return $false }
+    return (($a[0] -is [int] -or $a[0] -is [long]) -and $a[1] -is [string])
+}
+
+# @{ Written = @(@{ Path; Offset; Safe }); Overflow = @(paths) }. Mirrors _written_downloads.
+function Get-WrittenDownloads([string]$Command, [string]$Cwd, [long]$Since, $State) {
+    $targets = Get-DownloadTargets $Command $Cwd
+    $sizes = $null; $listings = $null
+    if ($null -ne $State) { $sizes = $State.Sizes; $listings = $State.Dirs }
+    $written = [System.Collections.Generic.List[object]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($t in $targets) {
+        if ($t.Kind -cne 'file') { continue }
         $candidates = [System.Collections.Generic.List[string]]::new()
         $candidates.Add($t.Path)
         if ($t.Numbered) {
@@ -1429,51 +1649,153 @@ function Get-WrittenDownloads([string]$Command, [string]$Cwd) {
             $rx = '^' + [regex]::Escape($base) + '\.\d+$'
             foreach ($e in $sorted) { if ($e -cmatch $rx) { $candidates.Add([System.IO.Path]::Combine($folder, $e)) } }
         }
-        $best = $null; $bestTime = 0.0
+        $best = $null; $bestTime = 0
         foreach ($c in $candidates) {
-            if (-not [System.IO.File]::Exists($c)) { continue }
-            $mtime = ([DateTimeOffset][System.IO.File]::GetLastWriteTimeUtc($c)).ToUnixTimeMilliseconds() / 1000.0
-            if ($mtime -lt ($now - $FreshSeconds)) { continue }
-            if ($null -eq $best -or $mtime -gt $bestTime -or ($mtime -eq $bestTime -and [string]::CompareOrdinal($c, $best) -gt 0)) {
-                $best = $c; $bestTime = $mtime
+            $ms = Get-ChangedMs $c
+            if ($null -eq $ms -or $ms -lt $Since) { continue }
+            if ($null -eq $best -or $ms -gt $bestTime -or ($ms -eq $bestTime -and [string]::CompareOrdinal($c, $best) -gt 0)) {
+                $best = $c; $bestTime = $ms
             }
         }
-        if ($null -ne $best -and -not $written.Contains($best)) { $written.Add($best) }
+        if ($null -eq $best -or -not $seen.Add($best)) { continue }
+        if (-not $t.Append) { $written.Add(@{ Path = $best; Offset = [long]0; Safe = $true }); continue }
+        $before = $null
+        if ($null -ne $sizes -and $sizes.ContainsKey($best)) { $before = $sizes[$best] }
+        if (-not (Test-SizeRecord $before)) { $written.Add(@{ Path = $best; Offset = [long]0; Safe = $false }); continue }
+        $size = [long]@($before)[0]; $ident = [string]@($before)[1]
+        if (-not [System.IO.File]::Exists($best)) { continue }
+        $nowSize = [System.IO.FileInfo]::new($best).Length
+        # Not there before, emptied or replaced since: everything in it is the command's.
+        $freshFile = $size -lt 0 -or $nowSize -lt $size -or (Get-HeadHash $best $size) -cne $ident
+        $offset = $size; if ($freshFile) { $offset = [long]0 }
+        $written.Add(@{ Path = $best; Offset = [long]$offset; Safe = $true })
     }
-    if ($written.Count -gt $MaxDownloads) { return , $written.GetRange(0, $MaxDownloads).ToArray() }
-    return , $written.ToArray()
+    foreach ($t in $targets) {
+        if ($t.Kind -cne 'dir') { continue }
+        $entries = $null
+        try { $entries = [string[]]@([System.IO.Directory]::GetFileSystemEntries($t.Path) | ForEach-Object { [System.IO.Path]::GetFileName($_) }) } catch { continue }
+        [array]::Sort($entries, [System.StringComparer]::Ordinal)
+        $before = $null
+        if ($null -ne $listings -and $listings.ContainsKey($t.Path) -and $null -ne $listings[$t.Path]) {
+            $before = [System.Collections.Generic.HashSet[string]]::new([string[]]@($listings[$t.Path]), [System.StringComparer]::Ordinal)
+        }
+        $fresh = [System.Collections.Generic.List[object]]::new()
+        foreach ($e in $entries) {
+            if ($null -ne $before -and $before.Contains($e)) { continue }
+            $p = [System.IO.Path]::Combine($t.Path, $e)
+            $ms = Get-ChangedMs $p
+            if ($null -eq $ms -or $ms -lt $Since) { continue }
+            # Newest first, then by name (insertion into a sorted list).
+            $k = 0
+            while ($k -lt $fresh.Count -and ($fresh[$k].T -gt $ms -or ($fresh[$k].T -eq $ms -and [string]::CompareOrdinal($fresh[$k].P, $p) -lt 0))) { $k++ }
+            $fresh.Insert($k, @{ T = $ms; P = $p })
+        }
+        foreach ($f in $fresh) { if ($seen.Add($f.P)) { $written.Add(@{ Path = $f.P; Offset = [long]0; Safe = ($null -ne $before) }) } }
+    }
+    $overflow = [System.Collections.Generic.List[string]]::new()
+    for ($i = $MaxDownloads; $i -lt $written.Count; $i++) { $overflow.Add($written[$i].Path) }
+    if ($written.Count -gt $MaxDownloads) { $written = $written.GetRange(0, $MaxDownloads) }
+    return @{ Written = $written.ToArray(); Overflow = $overflow.ToArray() }
 }
 
-function Test-StartsWithBytes([byte[]]$Data, [byte[]]$Prefix) {
-    if ($Data.Length -lt $Prefix.Length) { return $false }
-    for ($i = 0; $i -lt $Prefix.Length; $i++) { if ($Data[$i] -ne $Prefix[$i]) { return $false } }
+# Not a recorded review (nothing runs) and not a remote target (not this machine's files).
+# Mirrors _local_target.
+function Test-LocalTarget($Evt) {
+    $r = Get-Prop $Evt 'review_only'; $t = Get-Prop $Evt 'tool_target_is_remote'
+    return -not (($r -is [bool] -and $r) -or ($t -is [bool] -and $t))
+}
+
+function Get-FetchStatePath($Evt) {
+    $id = Get-Prop $Evt 'tool_use_id'
+    if (-not ($id -is [string]) -or -not ($id -cmatch '^[A-Za-z0-9_-]{1,128}$')) { return $null }
+    return [System.IO.Path]::Combine($script:StateDir, "$id.json")
+}
+
+# PreToolUse of a web command: start time, cwd, append sizes, folder listings. Mirrors _record_fetch_state.
+function Save-FetchState($Evt, [string]$Command) {
+    $state = Get-FetchStatePath $Evt
+    if ($null -eq $state -or -not (Test-Fetches $Command) -or -not (Test-LocalTarget $Evt)) { return }
+    $cwd = Get-EventCwd $Evt
+    $sizes = [ordered]@{}; $dirs = [ordered]@{}
+    foreach ($t in (Get-DownloadTargets $Command $cwd)) {
+        if ($t.Kind -ceq 'file' -and $t.Append) {
+            if ([System.IO.File]::Exists($t.Path)) {
+                $len = [System.IO.FileInfo]::new($t.Path).Length
+                $sizes[$t.Path] = [object[]]@($len, (Get-HeadHash $t.Path $len))
+            } else { $sizes[$t.Path] = [object[]]@(-1, '') }
+        } elseif ($t.Kind -ceq 'dir') {
+            $names = [string[]]@()
+            try { $names = [string[]]@([System.IO.Directory]::GetFileSystemEntries($t.Path) | ForEach-Object { [System.IO.Path]::GetFileName($_) }) } catch { }
+            if ($names.Count -le $MaxListing) { $dirs[$t.Path] = $names } else { $dirs[$t.Path] = $null }
+        }
+    }
+    try {
+        [void][System.IO.Directory]::CreateDirectory($script:StateDir)
+        $cutoff = [DateTime]::UtcNow.AddDays(-1)
+        foreach ($old in [System.IO.Directory]::GetFiles($script:StateDir)) {
+            if ([System.IO.File]::GetLastWriteTimeUtc($old) -lt $cutoff) { [System.IO.File]::Delete($old) }
+        }
+        $started = [long][Math]::Floor((Get-NowSeconds) * 1000)
+        $json = ConvertTo-Json -InputObject ([ordered]@{ cwd = $cwd; started = $started; sizes = $sizes; dirs = $dirs }) -Depth 5 -Compress
+        [System.IO.File]::WriteAllText($state, $json, [System.Text.UTF8Encoding]::new($false))
+    } catch { }
+}
+
+# What Save-FetchState saved for this tool call (and forget it): @{ Cwd; Started; Sizes; Dirs } or $null.
+function Get-FetchState($Evt) {
+    $state = Get-FetchStatePath $Evt
+    if ($null -eq $state) { return $null }
+    try {
+        $raw = [System.IO.File]::ReadAllText($state)
+        [System.IO.File]::Delete($state)
+        $obj = $raw | ConvertFrom-Json
+    } catch { return $null }
+    if ($null -eq $obj) { return $null }
+    $sizes = $null; $dirs = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
+    if ($null -ne $obj.sizes) {
+        $sizes = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
+        foreach ($p in $obj.sizes.PSObject.Properties) { $sizes[$p.Name] = $p.Value }
+    }
+    if ($null -ne $obj.dirs) { foreach ($p in $obj.dirs.PSObject.Properties) { $dirs[$p.Name] = $p.Value } }
+    $cwd = $null
+    if ($obj.cwd -is [string]) { $cwd = $obj.cwd }
+    return @{ Cwd = $cwd; Started = $obj.started; Sizes = $sizes; Dirs = $dirs }
+}
+
+function Test-StartsWithBytes([byte[]]$Data, [byte[]]$Prefix, [int]$At = 0) {
+    if ($Data.Length -lt ($At + $Prefix.Length)) { return $false }
+    for ($i = 0; $i -lt $Prefix.Length; $i++) { if ($Data[$At + $i] -ne $Prefix[$i]) { return $false } }
     return $true
 }
 
-# @{ Text; Whole } - Whole is false when the text is not the file verbatim. Mirrors _download_text.
-function Get-DownloadText([string]$Path) {
+function Read-FileBytes($Fs, [long]$Count) {
+    $buf = New-Object byte[] $Count
+    $read = 0
+    while ($read -lt $Count) { $n = $Fs.Read($buf, $read, $Count - $read); if ($n -le 0) { break }; $read += $n }
+    if ($read -lt $Count) { $short = New-Object byte[] $read; [System.Array]::Copy($buf, $short, $read); return , $short }
+    return , $buf
+}
+
+# @{ Text; Whole } for the file's bytes from $Offset on. Mirrors _download_text.
+function Get-DownloadText([string]$Path, [long]$Offset = 0) {
     $none = @{ Text = ''; Whole = $false }
     try {
         $fs = [System.IO.File]::OpenRead($Path)
         try {
-            $size = $fs.Length
-            if ($size -le (2 * $DownloadHalf)) {
-                $data = New-Object byte[] $size
-                $read = 0
-                while ($read -lt $size) { $n = $fs.Read($data, $read, $size - $read); if ($n -le 0) { break }; $read += $n }
+            $total = $fs.Length
+            if ($Offset -lt 0 -or $Offset -gt $total) { $Offset = 0 }
+            [void]$fs.Seek($Offset, [System.IO.SeekOrigin]::Begin)
+            if (($total - $Offset) -le (2 * $DownloadHalf)) {
+                $data = Read-FileBytes $fs ($total - $Offset)
                 $whole = $true
             } else {
-                $head = New-Object byte[] $DownloadHalf
-                $read = 0
-                while ($read -lt $DownloadHalf) { $n = $fs.Read($head, $read, $DownloadHalf - $read); if ($n -le 0) { break }; $read += $n }
-                [void]$fs.Seek($size - $DownloadHalf, [System.IO.SeekOrigin]::Begin)
-                $tail = New-Object byte[] $DownloadHalf
-                $read = 0
-                while ($read -lt $DownloadHalf) { $n = $fs.Read($tail, $read, $DownloadHalf - $read); if ($n -le 0) { break }; $read += $n }
-                $data = New-Object byte[] (2 * $DownloadHalf + 1)
-                [System.Array]::Copy($head, 0, $data, 0, $DownloadHalf)
-                $data[$DownloadHalf] = 10
-                [System.Array]::Copy($tail, 0, $data, $DownloadHalf + 1, $DownloadHalf)
+                $head = Read-FileBytes $fs $DownloadHalf
+                [void]$fs.Seek($total - $DownloadHalf, [System.IO.SeekOrigin]::Begin)
+                $tail = Read-FileBytes $fs $DownloadHalf
+                $data = New-Object byte[] ($head.Length + 1 + $tail.Length)
+                [System.Array]::Copy($head, 0, $data, 0, $head.Length)
+                $data[$head.Length] = 10
+                [System.Array]::Copy($tail, 0, $data, $head.Length + 1, $tail.Length)
                 $whole = $false
             }
         } finally { $fs.Dispose() }
@@ -1491,8 +1813,8 @@ function Get-DownloadText([string]$Path) {
         if (($b -ge 32 -and $b -lt 127) -or $b -eq 9 -or $b -eq 10 -or $b -eq 13) { $printable++ }
     }
     $texty = $printable -ge (0.9 * $sampleLen)
-    $magic = $false
-    foreach ($mg in $BinaryMagic) { if (Test-StartsWithBytes $data $mg) { $magic = $true; break } }
+    $magic = (Test-StartsWithBytes $data ([byte[]](0x66, 0x74, 0x79, 0x70)) 4) -or (Test-StartsWithBytes $data ([byte[]](0x75, 0x73, 0x74, 0x61, 0x72)) 257)
+    if (-not $magic) { foreach ($mg in $BinaryMagic) { if (Test-StartsWithBytes $data $mg) { $magic = $true; break } } }
     if ($magic -and -not $texty) { return $none }
     if ([array]::IndexOf($data, [byte]0) -ge 0) {
         # One NUL byte must not hide a page: scan its printable text (NULs dropped first).
@@ -1509,35 +1831,54 @@ function Get-DownloadText([string]$Path) {
         if ($run.Length -ge 4) { $runs.Add($run.ToString()) }
         return @{ Text = ($runs -join "`n"); Whole = $false }
     }
-    return @{ Text = [System.Text.Encoding]::UTF8.GetString($data); Whole = $whole }
+    return @{ Text = [System.Text.Encoding]::UTF8.GetString($data); Whole = ($whole -and -not $magic) }
 }
 
-# Move the file into the quarantine and write in its place either $Text itself (the
-# cleaned page) or, with -Notice, the withheld notice for reason $Text.
-function Invoke-Quarantine([string]$Path, [string]$Text, [switch]$Notice) {
-    $hash = ''
+# Move the command's bytes of the file (all of it, or what it appended after $Offset) into
+# the quarantine, then put $Text in their place - with -Notice, the withheld notice for
+# reason $Text. Returns the kept copy's name; when no copy can be kept the file is left
+# exactly as it was and $null is returned. Mirrors _quarantine.
+function Invoke-Quarantine([string]$Path, [string]$Text, [long]$Offset = 0, [switch]$Notice) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
         $fs = [System.IO.File]::OpenRead($Path)
-        try {
-            $sha = [System.Security.Cryptography.SHA256]::Create()
-            $hash = (($sha.ComputeHash($fs) | ForEach-Object { $_.ToString('x2') }) -join '')
-        } finally { $fs.Dispose() }
-    } catch {
-        $sha = [System.Security.Cryptography.SHA256]::Create()
-        $hash = (($sha.ComputeHash([byte[]]@()) | ForEach-Object { $_.ToString('x2') }) -join '')
-    }
+        try { [void]$fs.Seek($Offset, [System.IO.SeekOrigin]::Begin); $hash = (($sha.ComputeHash($fs) | ForEach-Object { $_.ToString('x2') }) -join '') }
+        finally { $fs.Dispose() }
+    } catch { return $null }
     $name = $hash.Substring(0, 12) + '-' + [System.IO.Path]::GetFileName($Path)
+    $dest = [System.IO.Path]::Combine($script:QuarantineDir, $name)
     try {
-        if (-not (Test-Path -LiteralPath $script:QuarantineDir)) { New-Item -ItemType Directory -Force -Path $script:QuarantineDir | Out-Null }
-        $dest = Join-Path $script:QuarantineDir $name
-        if ([System.IO.File]::Exists($dest)) { [System.IO.File]::Delete($dest) }
-        try { [System.IO.File]::Move($Path, $dest) }
-        catch { [System.IO.File]::Copy($Path, $dest, $true); [System.IO.File]::Delete($Path) }
-    } catch { }
+        [void][System.IO.Directory]::CreateDirectory($script:QuarantineDir)
+        if ($Offset -gt 0) {
+            $src = [System.IO.File]::OpenRead($Path)
+            try {
+                [void]$src.Seek($Offset, [System.IO.SeekOrigin]::Begin)
+                $dst = [System.IO.File]::Create($dest)
+                try { $src.CopyTo($dst) } finally { $dst.Dispose() }
+            } finally { $src.Dispose() }
+        } else {
+            if ([System.IO.File]::Exists($dest)) { [System.IO.File]::Delete($dest) }
+            try { [System.IO.File]::Move($Path, $dest) }
+            catch { [System.IO.File]::Copy($Path, $dest, $true); [System.IO.File]::Delete($Path) }
+        }
+    } catch {
+        if ([System.IO.File]::Exists($Path)) {
+            # A partial copy; the original is still in place.
+            try { [System.IO.File]::Delete($dest) } catch { }
+            return $null
+        }
+    }
     try {
         $content = $Text
         if ($Notice) { $content = Get-WithheldNotice $Text $name }
-        [System.IO.File]::WriteAllText($Path, $content, [System.Text.UTF8Encoding]::new($false))
+        $utf8 = [System.Text.UTF8Encoding]::new($false)
+        if ($Offset -gt 0) {
+            $fs = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write)
+            try { $fs.SetLength($Offset) } finally { $fs.Dispose() }
+            if ($content.Length -gt 0) { [System.IO.File]::AppendAllText($Path, $content, $utf8) }
+        } else {
+            [System.IO.File]::WriteAllText($Path, $content, $utf8)
+        }
     } catch { }
     return $name
 }
@@ -1546,13 +1887,36 @@ function Get-WithheldNotice([string]$Reason, [string]$Name) {
     return "[AgentGuards withheld this downloaded file]`n$Reason`nThe original is in $QuarantineShown$Name for the user to review; agents cannot read it.`n"
 }
 
+# One line of the model's note about a download AgentGuards changed or left alone. Mirrors _download_line.
+function Get-DownloadLine([string]$Path, [string]$Outcome, $Name = $null) {
+    $leftAsIs = @{
+        unsure    = 'flagged, left as it is (AgentGuards could not safely tell what this command wrote)'
+        stuck     = 'flagged, left as it is (it could not be moved to the quarantine)'
+        unchecked = "not checked (more than $MaxDownloads files in one command), left as it is"
+    }
+    if ($leftAsIs.ContainsKey($Outcome)) { return "    $Path $EmDash $($leftAsIs[$Outcome]): do not read it; tell the user" }
+    $what = @{
+        'replaced'    = 'replaced with a notice'
+        'cleaned'     = 'now holds the cleaned content'
+        'cut'         = 'the text this command appended was removed'
+        'cut-cleaned' = 'the text this command appended was cleaned'
+    }[$Outcome]
+    return "    $Path $EmDash $what; original in $QuarantineShown$Name"
+}
+
 # Scan the files a web command just wrote; quarantine a flagged one. Mirrors _scan_downloads.
 function Invoke-DownloadScan($Evt, [string]$Command) {
-    $withheldPaths = [System.Collections.Generic.List[string]]::new()
+    $state = Get-FetchState $Evt
+    if (-not (Test-LocalTarget $Evt)) { return }
+    $cwd = Get-EventCwd $Evt
+    if ($null -ne $state -and $null -ne $state.Cwd) { $cwd = $state.Cwd }
+    $found = Get-WrittenDownloads $Command $cwd (Get-FreshSince $state) $state
+    $withheldLines = [System.Collections.Generic.List[string]]::new()
     $withheldReasons = [System.Collections.Generic.List[string]]::new()
     $cleaned = [System.Collections.Generic.List[string]]::new()
-    foreach ($path in (Get-WrittenDownloads $Command (Get-EventCwd $Evt))) {
-        $dt = Get-DownloadText $path
+    foreach ($w in $found.Written) {
+        $path = $w.Path; $offset = [long]$w.Offset; $safe = [bool]$w.Safe
+        $dt = Get-DownloadText $path $offset
         if ($dt.Text.Trim().Length -eq 0) { continue }
         $payload = [ordered]@{ text = $dt.Text; use_case = 'web_fetch'; channel = 'codex_hook'; metadata = (Get-FetchMetadata $Evt) }
         $reason = $null
@@ -1570,42 +1934,108 @@ function Invoke-DownloadScan($Evt, [string]$Command) {
         }
         if ($null -eq $reason) {
             $decision = Get-Decision $result
-            $failing = Get-FailingChecks $result
+            $failing = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            foreach ($c in (Get-FailingChecks $result)) { [void]$failing.Add([string](Get-Prop $c 'check_name')) }
             $personalOnly = $failing.Count -gt 0
-            foreach ($c in $failing) { if (-not ($PersonalDataChecks -ccontains (Get-Prop $c 'check_name'))) { $personalOnly = $false } }
+            foreach ($n in $failing) { if (-not ($PersonalDataChecks -ccontains $n)) { $personalOnly = $false } }
             if ($decision -ceq 'allow' -or ($decision -ceq 'redact' -and $personalOnly)) { continue }
             $redacted = Get-Prop $result 'redacted_text'
-            if ($decision -ceq 'redact' -and $dt.Whole -and $redacted -is [string] -and $redacted.Trim().Length -gt 0 -and (Test-OnlyRedactResolvableFailed $result)) {
-                [void](Invoke-Quarantine $path $redacted)
-                $cleaned.Add($path)
-                continue
+            if ($decision -ceq 'redact' -and (Test-OnlyRedactResolvableFailed $result)) {
+                if (-not $dt.Whole -or -not $safe) {
+                    # A secret in a file AgentGuards can't rewrite is left alone; hidden instructions are not.
+                    if (-not $failing.Contains($HiddenCheck)) { continue }
+                } elseif ($redacted -is [string] -and $redacted.Trim().Length -gt 0) {
+                    $name = Invoke-Quarantine $path $redacted $offset
+                    if ($null -ne $name) {
+                        $outcome = 'cleaned'; if ($offset -gt 0) { $outcome = 'cut-cleaned' }
+                        $cleaned.Add((Get-DownloadLine $path $outcome $name))
+                    } else {
+                        $withheldLines.Add((Get-DownloadLine $path 'stuck')); $withheldReasons.Add('AgentGuards flagged a downloaded file.')
+                    }
+                    continue
+                }
             }
             $reason = Get-Message $result 'message' "$Shield [AgentGuards] Web content blocked`nDecision: block`nReason: policy - flagged by AgentGuards guardrails`nSeverity: high"
         }
-        [void](Invoke-Quarantine $path $reason -Notice)
-        $withheldPaths.Add($path); $withheldReasons.Add($reason)
+        if (-not $safe) {
+            $withheldLines.Add((Get-DownloadLine $path 'unsure')); $withheldReasons.Add($reason)
+            continue
+        }
+        if ($offset -gt 0) { $name = Invoke-Quarantine $path '' $offset }
+        else { $name = Invoke-Quarantine $path $reason 0 -Notice }
+        if ($null -eq $name) { $outcome = 'stuck' } elseif ($offset -gt 0) { $outcome = 'cut' } else { $outcome = 'replaced' }
+        $withheldLines.Add((Get-DownloadLine $path $outcome $name)); $withheldReasons.Add($reason)
+    }
+    foreach ($path in $found.Overflow) {
+        $withheldLines.Add((Get-DownloadLine $path 'unchecked')); $withheldReasons.Add("AgentGuards checks at most $MaxDownloads downloaded files per command.")
     }
     $notes = [System.Collections.Generic.List[string]]::new()
-    if ($withheldPaths.Count -gt 0) {
-        $listing = (@($withheldPaths) | ForEach-Object { "    $_" }) -join "`n"
-        $notes.Add("$($withheldReasons[0])`n`nAgentGuards withheld the downloaded file(s) below and replaced their contents with a notice; the originals are in $QuarantineShown for the user to review. Do not try to read them; fetch a different source or ask the user.`n$listing")
+    if ($withheldLines.Count -gt 0) {
+        $notes.Add("$($withheldReasons[0])`n`nAgentGuards withheld the downloaded file(s) below; agents cannot read the originals. Do not try to; fetch a different source or ask the user.`n" + ($withheldLines -join "`n"))
     }
     if ($cleaned.Count -gt 0) {
-        $listing = (@($cleaned) | ForEach-Object { "    $_" }) -join "`n"
-        $notes.Add("AgentGuards removed hidden instructions or sensitive values from the downloaded file(s) below; they now hold the cleaned content, and the originals are in $QuarantineShown for the user to review:`n$listing")
+        $notes.Add("AgentGuards removed hidden instructions or sensitive values from the downloaded file(s) below; the user can review the originals:`n" + ($cleaned -join "`n"))
     }
-    if ($withheldPaths.Count -gt 0) { Exit-BlockOutput ($notes -join "`n`n") }
+    if ($withheldLines.Count -gt 0) { Exit-BlockOutput ($notes -join "`n`n") }
     $script:DownloadNote = $notes -join "`n`n"
 }
 
-# Whether a command reaches into the quarantine (by path, or from inside it).
+# A glob pattern as a regex (*, ?, [...], [!...]); $null when it isn't one. Mirrors _glob_regex.
+function ConvertTo-GlobRegex([string]$Pattern) {
+    $sb = [System.Text.StringBuilder]::new(); $i = 0; $n = $Pattern.Length
+    while ($i -lt $n) {
+        $c = $Pattern[$i]
+        if ($c -ceq '*') { [void]$sb.Append('.*') }
+        elseif ($c -ceq '?') { [void]$sb.Append('.') }
+        elseif ($c -ceq '[') {
+            $j = $Pattern.IndexOf(']', $i + 1)
+            if ($j -lt 0) { [void]$sb.Append('\[') }
+            else {
+                $body = $Pattern.Substring($i + 1, $j - $i - 1)
+                if ($body.StartsWith('!')) { $body = '^' + $body.Substring(1) }
+                [void]$sb.Append('[' + $body.Replace('\', '\\') + ']')
+                $i = $j
+            }
+        } else { [void]$sb.Append([regex]::Escape([string]$c)) }
+        $i++
+    }
+    return $sb.ToString()
+}
+
+function Test-AgDirName([string]$Name) {
+    $name = $Name.ToLowerInvariant()
+    if ($name -ceq 'agentguards') { return $true }
+    if (-not ($name -cmatch '[*?\[]')) { return $false }
+    try { return [regex]::IsMatch('agentguards', '^(?:' + (ConvertTo-GlobRegex $name) + ')$') } catch { return $false }
+}
+
+# Whether a command reaches into the quarantine (mirrors _touches_quarantine).
 function Test-TouchesQuarantine([string]$Command, [string]$Cwd) {
-    if (-not ($Command -match 'quarantine')) { return $false }
-    if ($Command -match '\.agentguards') { return $true }
+    # Any mention of both, so quoting can't split the path.
+    if (($Command -match '\.agentguards') -and ($Command -match 'quarantine')) { return $true }
     $homeDir = [System.IO.Path]::GetDirectoryName($script:QuarantineDir)
     $c = Resolve-CommandPath $Cwd '.'
-    if ($null -eq $c) { return $false }
-    return ($c -ceq $homeDir -or $c.StartsWith($homeDir + [System.IO.Path]::DirectorySeparatorChar))
+    $inside = $null -ne $c -and ($c -ceq $homeDir -or $c.StartsWith($homeDir + [System.IO.Path]::DirectorySeparatorChar))
+    if ($inside -and (($Command -match 'quarantine') -or ($Command -cmatch $GlobPattern) -or ($Command -match $TreeReadPattern))) { return $true }
+    foreach ($m in [regex]::Matches($Command, $AgDirPattern)) {
+        if (-not (Test-AgDirName $m.Groups[1].Value)) { continue }
+        $rest = $m.Groups[2].Value
+        if (($rest -match 'quarantine') -or ($rest -cmatch $GlobPattern)) { return $true }
+        if ($rest.Trim([char[]]@('/', '\')).Length -eq 0 -and (($Command -match $TreeReadPattern) -or ($Command -cmatch $CdPattern))) { return $true }
+    }
+    return $false
+}
+
+# A file path (view_image) inside the quarantine. Mirrors _path_in_quarantine.
+function Test-PathInQuarantine([string]$Path, [string]$Cwd) {
+    $full = Resolve-CommandPath $Cwd $Path
+    if ($null -eq $full) { return $false }
+    $root = $script:QuarantineDir
+    $cmp = [System.StringComparison]::Ordinal
+    if (($env:OS -eq 'Windows_NT') -or ((Get-Variable -Name IsMacOS -ValueOnly -ErrorAction SilentlyContinue) -eq $true)) {
+        $cmp = [System.StringComparison]::OrdinalIgnoreCase
+    }
+    return ($full.Equals($root, $cmp) -or $full.StartsWith($root + [System.IO.Path]::DirectorySeparatorChar, $cmp))
 }
 
 function Test-OnlyRedactResolvableFailed($Result) {
@@ -1841,7 +2271,7 @@ function Invoke-ViewImage($Evt) {
     $cwd = Get-EventCwd $Evt
     $resolved = Resolve-CommandPath $cwd $path
     if ($null -eq $resolved) { Exit-Continue }
-    if (Test-TouchesQuarantine $resolved $cwd) {
+    if ((Test-PathInQuarantine $path $cwd) -or (Test-TouchesQuarantine $resolved $cwd)) {
         Exit-Deny "$Shield [AgentGuards] Quarantined download $EmDash access blocked`nFiles in $QuarantineShown are downloads AgentGuards withheld; only the user may open them."
     }
     if (-not (Test-Path -LiteralPath $resolved -PathType Leaf)) { Exit-Continue }
@@ -1864,6 +2294,8 @@ function Invoke-PreToolUse($Evt) {
     if (Test-TouchesQuarantine $ctx.Command (Get-EventCwd $Evt)) {
         Exit-Deny "$Shield [AgentGuards] Quarantined download $EmDash access blocked`nFiles in $QuarantineShown are downloads AgentGuards withheld; only the user may open them. Fetch a different source or ask the user."
     }
+    # What PostToolUse needs to scan this command's downloads (mirrors _record_fetch_state).
+    Save-FetchState $Evt $ctx.Command
     # Images/PDFs the command reads: scan them first (after the quarantine check).
     $scanTool = $toolName
     if ([string]::IsNullOrEmpty($scanTool)) { $scanTool = 'shell' }
@@ -1952,7 +2384,7 @@ function Invoke-CodeScan($ToolInput) {
 
 function Invoke-PostToolUse($Evt) {
     $ctx = Get-ToolContext $Evt
-    $isWeb = $ctx.Command.Length -gt 0 -and (Test-WebCommand $ctx.Command)
+    $isWeb = $ctx.Command.Length -gt 0 -and (Test-Fetches $ctx.Command)
     if ($isWeb) { Invoke-DownloadScan $Evt $ctx.Command }
     if ((Test-McpFetchTool ([string](Get-Prop $Evt 'tool_name' ''))) -or $isWeb) {
         $output = Get-ToolResponseText $Evt

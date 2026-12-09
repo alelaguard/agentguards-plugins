@@ -195,7 +195,7 @@ def _resolve_url() -> str:
 AGENTGUARDS_URL = _resolve_url()
 # This plugin's version, sent with every request ("codex/py/<version>") so the API
 # can tell an outdated plugin how to update. Must equal plugin.json (a test checks).
-_PLUGIN_VERSION = "0.2.27"
+_PLUGIN_VERSION = "0.2.28"
 
 # Per-session approval cache. A command reaching PostToolUse actually ran (= it
 # was approved), so we remember its binaries keyed by session_id and skip
@@ -659,7 +659,8 @@ def _statements(command: str) -> list[list[str]]:
 
     Splits on ; && || & | and newlines OUTSIDE quotes and $(...), so the `;` in
     `python3 -c "import x; get(url)"` does not cut the script in two, and a heredoc's
-    body stays with the command that reads it.
+    body stays with the command that reads it. `>|` (clobber) is a redirection, not a
+    pipe; `|&` is a pipe.
     """
     s = command or ""
     statements: list[list[str]] = []
@@ -729,9 +730,9 @@ def _statements(command: str) -> list[list[str]]:
                 end_statement()
                 i += 2
                 continue
-            if c == "|":
+            if c == "|" and not (i and s[i - 1] == ">"):
                 end_part()
-                i += 1
+                i += 2 if s.startswith("|&", i) else 1  # |& pipes stderr too
                 continue
             # `&` separates statements, except in redirections: 2>&1, &>file.
             if c in ";\n" or (c == "&" and not (i and s[i - 1] in "<>") and s[i + 1:i + 2] != ">"):
@@ -1170,29 +1171,51 @@ def _fetch_metadata(event: dict) -> dict:
 # --- downloaded files ---------------------------------------------------------------------
 # `curl -o page.html URL` prints nothing, so scanning the command's output scans nothing,
 # and a later `cat page.html` (or grep -r, a glob, an editor) is not a fetch. So when a web
-# command finishes, the files it wrote are scanned, and a flagged one is QUARANTINED: the
-# original moves to ~/.agentguards/quarantine/ and the file is rewritten with the cleaned
-# page (hidden instructions / secrets removed) or a withheld notice. Every later way of
-# reading it then reads the safe version. Commands that touch the quarantine are denied.
+# command finishes (PostToolUse runs for a non-zero exit too), the files it wrote are
+# scanned, and a flagged one is QUARANTINED: the original moves to
+# ~/.agentguards/quarantine/ and the file is rewritten with the cleaned page (hidden
+# instructions / secrets removed) or a withheld notice, so every later way of reading it
+# reads the safe version. For `>> file`, `tee -a`, Add-Content and Out-File -Append only
+# what the command appended is scanned and, if flagged, cut off again: the user's own
+# earlier content is never moved or rewritten. A file is changed only when it is certain
+# the command wrote it and a copy was kept; otherwise it is left as it is and the model is
+# told not to read it. Commands that touch the quarantine are denied. Hardened in 0.2.28
+# along with the Claude Code hook (0.2.44).
 
 _QUARANTINE_DIR = str(Path.home() / ".agentguards" / "quarantine")
 _QUARANTINE_SHOWN = "~/.agentguards/quarantine/"
+# What PostToolUse needs to know about the moment before a fetch command ran, recorded
+# at PreToolUse (keyed by tool_use_id): its cwd (the shell's cwd may have moved by
+# PostToolUse), the size and identity of each file it appends to (so only its own bytes
+# are scanned), and the names already in each folder it may write unpredictable names to
+# (so only files it created are touched).
+_STATE_DIR = str(Path.home() / ".agentguards" / "pending")
+_MAX_LISTING = 5000
 # Read whole up to 1 MiB; a bigger file is scanned as its first and last 512 KiB — the
 # parts an agent's truncated `cat` would show — and is never written back from that.
 _DOWNLOAD_HALF = 512 * 1024
-_MAX_DOWNLOADS = 5
-# A predicted target counts only if this command wrote it: modified within this window.
-# Keeps a user's own older index.html from being scanned (and replaced) in place of the
-# index.html.1 wget actually wrote.
+_MAX_DOWNLOADS = 10
+# A file counts as written by this command only if it changed after the command started:
+# the time PreToolUse recorded, less slack for clock granularity; without a record, the
+# last _FRESH_SECONDS. "Changed" is the later of mtime and ctime — wget and `curl -R` set
+# mtime to the server's Last-Modified, ctime nobody can set.
 _FRESH_SECONDS = 120
+_FRESH_SLACK = 10
 _NOT_FILES = {"", "-", "/dev/null", "/dev/stdout", "/dev/stderr"}
 # Formats with no text worth scanning; checked only when the bytes are not mostly text.
 _BINARY_MAGIC = (b"\x1f\x8b", b"PK\x03\x04", b"\xfd7zXZ\x00", b"BZh", b"\x28\xb5\x2f\xfd",
                  b"7z\xbc\xaf\x27\x1c", b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"\x7fELF",
-                 b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\x00asm", b"MZ")
+                 b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\x00asm", b"MZ", b"%PDF-",
+                 b"SQLite format 3\x00", b"!<arch>\n", b"Rar!\x1a\x07", b"OggS", b"fLaC",
+                 b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", b"wOFF", b"wOF2", b"\x1a\x45\xdf\xa3",
+                 b"\xed\xab\xee\xdb", b"ID3", b"RIFF")
 # Personal data alone (a byline, a maintainer's name) does not quarantine a download.
 _PERSONAL_DATA_CHECKS = {"presidio", "pii_detection"}
-_REDIRECT_RE = re.compile(r"^(?:1|&)?>>?(.*)$")
+# An unquoted redirection operator, as _words splits it out: >, >>, >|, 1>, &>, 2>> …
+_REDIRECT_OP_RE = re.compile(r"^(\d*|&)(>>?)\|?$")
+_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+# $NAME, ${NAME}, and PowerShell's $env:NAME.
+_VAR_RE = re.compile(r"\$(?:(?i:env):([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 # curl/wget short options that take a value: `-XPOST` is -X POST, not -O.
 _CURL_SHORT_VALUE = set("AbcCdDeEFHKmoPQrtTuUwxXyYz")
 _CURL_LONG_VALUE = {
@@ -1225,7 +1248,10 @@ def _event_cwd(event: dict) -> str:
 
 
 # Home-relative spellings a download path can use: ~/x, ~\x, $HOME\x, $env:USERPROFILE\x.
-_HOME_PREFIX_RE = re.compile(r"^(?:~|\$HOME|\$env:USERPROFILE)(?=$|[\\/])", re.I)
+
+
+# Home-relative spellings a download path can use: ~/x, ~\x, $HOME\x, ${HOME}/x, $env:USERPROFILE\x.
+_HOME_PREFIX_RE = re.compile(r"^(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE)(?=$|[\\/])", re.I)
 
 
 def _resolve_path(cwd: str, path: str) -> str:
@@ -1234,11 +1260,14 @@ def _resolve_path(cwd: str, path: str) -> str:
 
 
 def _words(text: str) -> list[str]:
-    """Shell words with quotes removed: `-H "Accept: x"` is two words, not three."""
+    """Shell words with quotes removed: `-H "Accept: x"` is two words, not three. An
+    unquoted redirection operator is a word of its own: `x>out` is `x` `>` `out`, and
+    `2>>err` is `2>>` `err`."""
     words: list[str] = []
     cur: list[str] = []
-    quote, has = "", False
-    for c in text:
+    quote, has, i, n = "", False, 0, len(text)
+    while i < n:
+        c = text[i]
         if quote:
             if c == quote:
                 quote = ""
@@ -1250,11 +1279,61 @@ def _words(text: str) -> list[str]:
             if cur or has:
                 words.append("".join(cur))
             cur, has = [], False
+        elif c == ">":
+            prefix = "".join(cur)
+            if has or not re.fullmatch(r"\d*|&", prefix):
+                if cur or has:
+                    words.append(prefix)
+                prefix = ""
+            op = prefix + ">"
+            if text.startswith(">", i + 1):
+                op, i = op + ">", i + 1
+            if text.startswith("|", i + 1):
+                op, i = op + "|", i + 1
+            words.append(op)
+            cur, has = [], False
         else:
             cur.append(c)
+        i += 1
     if cur or has:
         words.append("".join(cur))
     return words
+
+
+def _unwrap(part: str) -> str:
+    """The command inside `( … )`, `{ …` or after a loop / if keyword (`do curl …`);
+    backslash-newline continuations joined."""
+    p = re.sub(r"\\\r?\n", " ", part).strip()
+    p = re.sub(r"^(?:(?:do|then|else|if|elif|while|until|!)\s+)+", "", p)
+    if p.startswith("(") and not p.startswith("(("):
+        p = p[1:]
+    elif p.startswith("{") and (len(p) == 1 or p[1].isspace()):
+        p = p[1:]
+    if p.endswith(")") and p.count(")") > p.count("("):
+        p = p[:-1]
+    return p.strip()
+
+
+def _expand(word: str, env: dict) -> str | None:
+    """$NAME / ${NAME} from the command's own earlier assignments, then the environment
+    the command inherits; $env:NAME from the environment. None when the value can't be known here: an unset or unknown
+    variable, a command substitution, $1, $@ …"""
+    if "$(" in word or "`" in word:
+        return None
+    word = _HOME_PREFIX_RE.sub(lambda _m: str(Path.home()), word, count=1)
+    unknown = False
+
+    def sub(m):
+        nonlocal unknown
+        name = m.group(1) or m.group(2) or m.group(3)
+        value = env[name] if name in env else os.environ.get(name)
+        if value is None:
+            unknown = True
+            return ""
+        return value
+
+    out = _VAR_RE.sub(sub, word)
+    return None if unknown or "$" in out else out
 
 
 def _is_download_url(word: str) -> bool:
@@ -1271,10 +1350,12 @@ def _url_file_name(url: str, keep_query: bool) -> str:
     return name
 
 
-def _curl_outputs(args: list[str]) -> list[str]:
+def _curl_outputs(args: list[str]) -> tuple[list[str], str | None]:
+    """curl's output files, and the folder to scan when the server names the file
+    (-J / --remote-header-name), else None."""
     outputs: list[str] = []
     urls: list[str] = []
-    outdir, remote, j = "", False, 0
+    outdir, remote, header_name, j = "", False, False, 0
     while j < len(args):
         tok, nxt = args[j], (args[j + 1] if j + 1 < len(args) else "")
         if tok in ("-o", "--output"):
@@ -1289,6 +1370,8 @@ def _curl_outputs(args: list[str]) -> list[str]:
             outdir = tok.split("=", 1)[1]
         elif tok in ("--remote-name", "--remote-name-all"):
             remote = True
+        elif tok == "--remote-header-name":
+            header_name = True
         elif tok == "--url":
             urls.append(nxt)
             j += 1
@@ -1298,10 +1381,12 @@ def _curl_outputs(args: list[str]) -> list[str]:
             if "=" not in tok and tok in _CURL_LONG_VALUE:
                 j += 1
         elif re.match(r"^-[A-Za-z]", tok):
-            # A short-flag cluster: -sSLo page.html, -opage.html, -sLO, -XPOST.
+            # A short-flag cluster: -sSLo page.html, -opage.html, -sLO, -OJ, -XPOST.
             for k, ch in enumerate(tok[1:], 1):
                 if ch == "O":
                     remote = True
+                elif ch == "J":
+                    header_name = True
                 elif ch in _CURL_SHORT_VALUE:
                     value = tok[k + 1:]
                     if not value:
@@ -1316,15 +1401,17 @@ def _curl_outputs(args: list[str]) -> list[str]:
     if remote:
         outputs += [n for n in (_url_file_name(u, False) for u in urls) if n]
     # curl applies --output-dir to -o names as well as -O ones.
-    return [o if not outdir or os.path.isabs(o) or o in _NOT_FILES else os.path.join(outdir, o)
-            for o in outputs]
+    outputs = [o if not outdir or os.path.isabs(o) or o in _NOT_FILES else os.path.join(outdir, o)
+               for o in outputs]
+    return outputs, ((outdir or ".") if remote and header_name else None)
 
 
-def _wget_outputs(args: list[str]) -> tuple[list[str], bool]:
-    """wget's output files, and whether they are default names (wget then writes name.1,
-    name.2 ... when the name is taken)."""
+def _wget_outputs(args: list[str]) -> tuple[list[str], bool, str | None]:
+    """wget's output files; whether they are default names (wget then writes name.1,
+    name.2 ... when the name is taken); and the folder to scan when the server names the
+    file (--content-disposition, --trust-server-names), else None."""
     urls: list[str] = []
-    prefix, document, j = "", None, 0
+    prefix, document, server_names, j = "", None, False, 0
     while j < len(args):
         tok, nxt = args[j], (args[j + 1] if j + 1 < len(args) else "")
         if tok in ("--output-document", "--directory-prefix"):
@@ -1337,6 +1424,8 @@ def _wget_outputs(args: list[str]) -> tuple[list[str], bool]:
             document = tok.split("=", 1)[1]
         elif tok.startswith("--directory-prefix="):
             prefix = tok.split("=", 1)[1]
+        elif tok in ("--content-disposition", "--trust-server-names"):
+            server_names = True
         elif tok.startswith("--"):
             if "=" not in tok and tok in _WGET_LONG_VALUE:
                 j += 1
@@ -1356,22 +1445,24 @@ def _wget_outputs(args: list[str]) -> tuple[list[str], bool]:
             urls.append(tok)
         j += 1
     if document is not None:
-        return [document], False
-    return [os.path.join(prefix, _url_file_name(u, True) or "index.html") for u in urls], True
+        return [document], False, None
+    files = [os.path.join(prefix, _url_file_name(u, True) or "index.html") for u in urls]
+    return files, True, ((prefix or ".") if server_names else None)
 
 
-# PowerShell file writers that take the path as their first positional argument, and the
-# options of theirs that take a value (so `Out-File -Encoding utf8 x` writes x, not utf8).
 _PS_WRITERS = {"out-file", "set-content", "add-content", "sc", "ac"}
+_PS_APPENDERS = {"add-content", "ac"}
 _PS_PATH_OPTIONS = {"-filepath", "-path", "-literalpath"}
 _PS_VALUE_OPTIONS = {"-encoding", "-width", "-value", "-inputobject", "-stream", "-delimiter"}
 _DOWNLOAD_FILE_RE = re.compile(r"\.DownloadFile\(\s*['\"][^'\"]*['\"]\s*,\s*['\"]([^'\"]+)['\"]", re.I)
 
 
-def _powershell_outputs(part: str, words: list[str], names: list[str]) -> list[str]:
-    """Files a PowerShell fetch writes: Invoke-WebRequest/irm -OutFile, Start-BitsTransfer
-    -Destination, `| Out-File`/Set-Content/Add-Content, WebClient.DownloadFile(url, path)."""
+def _powershell_outputs(part: str, words: list[str], names: list[str]) -> list[tuple[str, bool]]:
+    """(file, append) for what a PowerShell fetch writes: Invoke-WebRequest/irm -OutFile,
+    Start-BitsTransfer -Destination, `| Out-File`/Set-Content/Add-Content,
+    WebClient.DownloadFile(url, path). Add-Content and Out-File -Append append."""
     outputs: list[str] = []
+    writer_out: list[str] = []
     for i, word in enumerate(words):
         low = word.lower()
         if low in ("-outfile", "-destination") and i + 1 < len(words):
@@ -1383,11 +1474,11 @@ def _powershell_outputs(part: str, words: list[str], names: list[str]) -> list[s
         while j < len(words):
             low = words[j].lower()
             if low in _PS_PATH_OPTIONS and j + 1 < len(words):
-                outputs.append(words[j + 1])
+                writer_out.append(words[j + 1])
                 positional = ""
                 j += 1
             elif low.startswith(tuple(o + ":" for o in _PS_PATH_OPTIONS)):
-                outputs.append(words[j].split(":", 1)[1])
+                writer_out.append(words[j].split(":", 1)[1])
                 positional = ""
             elif low in _PS_VALUE_OPTIONS:
                 j += 1
@@ -1395,52 +1486,170 @@ def _powershell_outputs(part: str, words: list[str], names: list[str]) -> list[s
                 positional = words[j]
             j += 1
         if positional:
-            outputs.append(positional)
+            writer_out.append(positional)
+    append = bool(names) and (names[0] in _PS_APPENDERS or (
+        names[0] == "out-file" and any(w.lower() == "-append" for w in words)))
     outputs += _DOWNLOAD_FILE_RE.findall(part)
-    return outputs
+    return [(o, False) for o in outputs] + [(o, append) for o in writer_out]
 
 
-def _download_targets(command: str, cwd: str) -> list[tuple[str, bool]]:
-    """(path, numbered) for each file the fetching statements of *command* may write:
-    curl -o/-O/--output-dir, wget -O/-P/default names, and > / >> / tee anywhere in the
-    fetching statement's pipeline. Other statements (`git diff > x.patch; curl …`) and
-    heredoc bodies are not looked at."""
-    found: list[tuple[str, bool]] = []
+_CD_WORDS = {"cd", "pushd", "set-location", "sl", "push-location", "chdir"}
+
+
+def _download_targets(command: str, cwd: str) -> list[tuple[str, str, bool, bool]]:
+    """(kind, path, numbered, append) for what the fetching statements of *command* may
+    write. kind "file": a predicted file — curl -o/-O/--output-dir, wget -O/-P/default
+    names, > / >> / >| / tee anywhere in the fetching statement's pipeline. kind "dir": a
+    folder whose freshly written files are scanned, for names the command line does not
+    show (curl -J, wget --content-disposition, a path built from an unknown variable).
+    `cd DIR` and NAME=value statements before the fetch are followed; other statements
+    (`git diff > x.patch; curl …`) and heredoc bodies are not looked at."""
+    found: list[tuple[str, str, bool, bool]] = []
+    env: dict = {"PWD": cwd}
+    saved: list[tuple[str, dict]] = []  # cwd / variables outside each ( … ) subshell
+
+    def add(entry):
+        if entry not in found:
+            found.append(entry)
+
     for statement in _statements(command):
-        if not any(_is_web_part(p) for p in statement):
-            continue
-        for part in statement:
-            words = _words(part.split("\n", 1)[0])
-            names = [_binary_name(w.split("/")[-1]) for w in words]
-            outputs: list[tuple[str, bool]] = []
-            for i, word in enumerate(words):
-                m = _REDIRECT_RE.match(word)
-                if m and not m.group(1).startswith("&"):
-                    outputs.append((m.group(1) or (words[i + 1] if i + 1 < len(words) else ""), False))
-            binaries = [_binary_name(b) for b in _command_binaries(part)]
-            outputs += [(o, False) for o in _powershell_outputs(part, words, names)]
-            if "tee" in binaries and "tee" in names:
-                outputs += [(w, False) for w in words[names.index("tee") + 1:] if not w.startswith("-")]
-            if "curl" in binaries and "curl" in names:
-                outputs += [(o, False) for o in _curl_outputs(words[names.index("curl") + 1:])]
-            if "wget" in binaries and "wget" in names:
-                files, numbered = _wget_outputs(words[names.index("wget") + 1:])
-                outputs += [(f, numbered) for f in files]
-            for out, numbered in outputs:
-                if out in _NOT_FILES or _REDIRECT_RE.match(out):
-                    continue
-                entry = (_resolve_path(cwd, out), numbered)
-                if entry not in found:
-                    found.append(entry)
+        head, tail = statement[0].strip(), statement[-1].strip()
+        opens = head.startswith("(") and not head.startswith("((")
+        if opens and len(statement) == 1:
+            tail = tail[1:]
+        closes = tail.endswith(")") and tail.count(")") > tail.count("(")
+        if opens and not closes:
+            saved.append((cwd, dict(env)))
+        try:
+            cwd, env = _statement_targets(statement, cwd, env, add)
+        finally:
+            if closes and not opens and saved:
+                cwd, env = saved.pop()
     return found
 
 
-def _written_downloads(command: str, cwd: str) -> list[str]:
-    """The files the command actually wrote: an existing regular file, modified in the last
-    _FRESH_SECONDS; for a wget default name the newest of name, name.1, name.2 ..."""
-    now = time.time()
-    written: list[str] = []
-    for path, numbered in _download_targets(command, cwd):
+def _statement_targets(statement: list[str], cwd: str, env: dict, add) -> tuple[str, dict]:
+    """One statement of _download_targets: follow a cd / assignment, or add the targets
+    of a fetching statement. Returns the cwd and variables after it."""
+    parts = [_unwrap(p) for p in statement]
+    first = _words(parts[0].split("\n", 1)[0]) if parts else []
+    if len(parts) == 1 and first:
+        if first[0].lower() in _CD_WORDS:
+            value = _expand(first[1] if len(first) > 1 else "~", env)
+            if value is not None and value != "-":
+                cwd = _resolve_path(cwd, value)
+                env["PWD"] = cwd
+            return cwd, env
+        names = first[1:] if first[0] in ("export", "local", "declare", "readonly") else first
+        assigns = [_ASSIGN_RE.match(w) for w in names]
+        if assigns and all(assigns):
+            for m in assigns:
+                env[m.group(1)] = _expand(m.group(2), env)
+            return cwd, env
+    if not any(_is_web_part(p) for p in parts):
+        return cwd, env
+    for part in parts:
+        words = _words(part.split("\n", 1)[0])
+        if "$(" in part and words and words[-1].endswith(")") and "(" not in words[-1]:
+            words[-1] = words[-1][:-1]  # `$(curl … -o x.html)`: the paren closes the $(
+        names = [_binary_name(w.split("/")[-1]) for w in words]
+        outputs: list[tuple[str, bool, bool]] = []  # (word, numbered, append)
+        folders: list[str] = []
+        for i, word in enumerate(words):
+            m = _REDIRECT_OP_RE.match(word)
+            if m and m.group(1) in ("", "1", "&") and i + 1 < len(words):
+                outputs.append((words[i + 1], False, m.group(2) == ">>"))
+        binaries = [_binary_name(b) for b in _command_binaries(part)]
+        outputs += [(o, False, append) for o, append in _powershell_outputs(part, words, names)]
+        if "tee" in binaries and "tee" in names:
+            args = []
+            for w in words[names.index("tee") + 1:]:
+                if _REDIRECT_OP_RE.match(w):
+                    break
+                args.append(w)
+            append = any(a == "--append" or re.fullmatch(r"-[A-Za-z]*a[A-Za-z]*", a) for a in args)
+            outputs += [(w, False, append) for w in args if not w.startswith("-")]
+        if "curl" in binaries and "curl" in names:
+            files, folder = _curl_outputs(words[names.index("curl") + 1:])
+            outputs += [(o, False, False) for o in files]
+            folders += [folder] if folder else []
+        if "wget" in binaries and "wget" in names:
+            files, numbered, folder = _wget_outputs(words[names.index("wget") + 1:])
+            outputs += [(f, numbered, False) for f in files]
+            folders += [folder] if folder else []
+        for out, numbered, append in outputs:
+            if out in _NOT_FILES or _REDIRECT_OP_RE.match(out):
+                continue
+            value = _expand(out, env)
+            if value is None:
+                # A name only the shell knows: look at what the command created in its folder.
+                head = re.split(r"[$`]", out, maxsplit=1)[0]
+                folders.append(head[:max(head.rfind("/"), head.rfind("\\")) + 1] or ".")
+                continue
+            if value not in _NOT_FILES:
+                add(("file", _resolve_path(cwd, value), numbered, append))
+        for folder in folders:
+            value = _expand(folder, env)
+            add(("dir", _resolve_path(cwd, value if value is not None else "."), False, False))
+    return cwd, env
+
+
+def _fetches(command: str) -> bool:
+    """A web command, also inside ( … ) / { … } or after a line continuation."""
+    return _is_web_command(command) or any(
+        _is_web_part(_unwrap(p)) for statement in _statements(command) for p in statement)
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _fresh_since(state: dict | None) -> int:
+    """Milliseconds since the epoch: a file changed at or after this was written by the
+    command — when PreToolUse recorded it starting (see _FRESH_SECONDS)."""
+    started = state.get("started") if isinstance(state, dict) else None
+    if isinstance(started, int) and not isinstance(started, bool) and started > 0:
+        return started - _FRESH_SLACK * 1000
+    return int((_now() - _FRESH_SECONDS) * 1000)
+
+
+def _changed_ms(path: str) -> int | None:
+    """When a regular file last changed (later of mtime and ctime), in ms; None if absent."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return max(st.st_mtime_ns, st.st_ctime_ns) // 1_000_000
+
+
+def _head_hash(path: str, size: int) -> str:
+    """SHA-256 of the first min(size, 4 KiB) bytes: if they changed, the file was replaced
+    (deleted and written again — an inode can be reused at once), so a recorded size no
+    longer says where the command's bytes start. "" when unreadable."""
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read(min(max(size, 0), 4096))).hexdigest()
+    except OSError:
+        return ""
+
+
+def _written_downloads(command: str, cwd: str, since: int,
+                       state: dict | None) -> tuple[list[tuple[str, int, bool]], list[str]]:
+    """([(path, offset, safe)], overflow) for the files the command wrote: a predicted
+    file changed since *since* (for a wget default name the newest of name, name.1 ...),
+    then a scanned folder's fresh files, newest first. offset is where the command's own
+    bytes start (0, or for an append the size recorded before it ran). safe is False when
+    AgentGuards can't tell the command's bytes from the user's — an append with no
+    record, a folder file with no listing to show it is new — and the file must not be
+    changed. Files past _MAX_DOWNLOADS are returned as overflow, unscanned."""
+    targets = _download_targets(command, cwd)
+    sizes = state.get("sizes") if isinstance(state, dict) and isinstance(state.get("sizes"), dict) else None
+    listings = state.get("dirs") if isinstance(state, dict) and isinstance(state.get("dirs"), dict) else {}
+    written: list[tuple[str, int, bool]] = []
+    seen: set[str] = set()
+    for kind, path, numbered, append in [t for t in targets if t[0] == "file"]:
         candidates = [path]
         if numbered:
             folder, base = os.path.split(path)
@@ -1450,33 +1659,123 @@ def _written_downloads(command: str, cwd: str) -> list[str]:
                 entries = []
             candidates += [os.path.join(folder, e) for e in entries
                            if re.fullmatch(re.escape(base) + r"\.\d+", e)]
-        fresh = []
-        for candidate in candidates:
+        fresh = [(t, c) for c in candidates if (t := _changed_ms(c)) is not None and t >= since]
+        if not fresh:
+            continue
+        newest = max(fresh)[1]
+        if newest in seen:
+            continue
+        seen.add(newest)
+        if not append:
+            written.append((newest, 0, True))
+            continue
+        before = sizes.get(newest) if sizes is not None else None
+        if not (isinstance(before, list) and len(before) == 2 and isinstance(before[0], int)
+                and not isinstance(before[0], bool) and isinstance(before[1], str)):
+            written.append((newest, 0, False))
+            continue
+        size, ident = before
+        try:
+            now_size = os.stat(newest).st_size
+        except OSError:
+            continue
+        # Not there before, emptied or replaced since: everything in it is the command's.
+        fresh_file = size < 0 or now_size < size or _head_hash(newest, size) != ident
+        written.append((newest, 0 if fresh_file else size, True))
+    for kind, folder, _numbered, _append in [t for t in targets if t[0] == "dir"]:
+        try:
+            entries = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        listing = listings.get(folder)
+        before = set(listing) if isinstance(listing, list) else None
+        fresh = [(t, p, e) for e in entries
+                 if (t := _changed_ms(p := os.path.join(folder, e))) is not None and t >= since
+                 and (before is None or e not in before)]
+        for _t, p, _e in sorted(fresh, key=lambda x: (-x[0], x[1])):
+            if p not in seen:
+                seen.add(p)
+                written.append((p, 0, before is not None))
+    return written[:_MAX_DOWNLOADS], [w[0] for w in written[_MAX_DOWNLOADS:]]
+
+
+def _local_target(event: dict) -> bool:
+    """Whether the command ran on this machine with a real effect: not a recorded review
+    (review_only: nothing runs) and not a remote target (tool_target_is_remote: its files
+    are not ours to read)."""
+    return event.get("review_only") is not True and event.get("tool_target_is_remote") is not True
+
+
+def _state_path(event: dict) -> str | None:
+    tool_use_id = event.get("tool_use_id")
+    if not isinstance(tool_use_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", tool_use_id):
+        return None
+    return os.path.join(_STATE_DIR, tool_use_id + ".json")
+
+
+def _record_fetch_state(event: dict, command: str) -> None:
+    """PreToolUse of a fetch command: what _STATE_DIR describes."""
+    state = _state_path(event)
+    if not state or not _fetches(command) or not _local_target(event):
+        return
+    cwd = _event_cwd(event)
+    sizes: dict = {}
+    dirs: dict = {}
+    for kind, path, _numbered, append in _download_targets(command, cwd):
+        if kind == "file" and append:
             try:
-                st = os.stat(candidate)
+                size = os.stat(path).st_size
+                sizes[path] = [size, _head_hash(path, size)]
             except OSError:
-                continue
-            if stat.S_ISREG(st.st_mode) and st.st_mtime >= now - _FRESH_SECONDS:
-                fresh.append((st.st_mtime, candidate))
-        if fresh:
-            newest = max(fresh)[1]
-            if newest not in written:
-                written.append(newest)
-    return written[:_MAX_DOWNLOADS]
+                sizes[path] = [-1, ""]
+        elif kind == "dir":
+            try:
+                names = sorted(os.listdir(path))
+            except OSError:
+                names = []  # not there yet: whatever appears in it is the command's
+            dirs[path] = names if len(names) <= _MAX_LISTING else None
+    try:
+        os.makedirs(_STATE_DIR, mode=0o700, exist_ok=True)
+        # Leftovers from commands that never finished (denied, interrupted): a day is plenty.
+        for entry in os.listdir(_STATE_DIR):
+            old = os.path.join(_STATE_DIR, entry)
+            if os.stat(old).st_mtime < _now() - 86400:
+                os.remove(old)
+        with open(state, "w", encoding="utf-8") as fh:
+            json.dump({"cwd": cwd, "started": int(_now() * 1000), "sizes": sizes, "dirs": dirs}, fh)
+    except OSError:
+        pass
 
 
-def _download_text(path: str) -> tuple[str, bool]:
-    """(text to scan, whole): whole is False when the text is not the file verbatim —
-    head+tail of a big file, UTF-16, or text pulled out of binary — so it is never
-    written back. ("", False) for a real binary format or an unreadable file."""
+def _take_fetch_state(event: dict) -> dict | None:
+    """What _record_fetch_state saved for this tool call (and forget it)."""
+    state = _state_path(event)
+    if not state:
+        return None
+    try:
+        with open(state, encoding="utf-8") as fh:
+            data = json.load(fh)
+        os.remove(state)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _download_text(path: str, offset: int = 0) -> tuple[str, bool]:
+    """(text to scan, whole) for the file's bytes from *offset* on. whole is False when
+    the text is not those bytes verbatim — head+tail of a big file, UTF-16, text pulled
+    out of binary, a binary format — so it is never written back. ("", False) for a real
+    binary format or an unreadable file."""
     try:
         with open(path, "rb") as fh:
-            size = os.fstat(fh.fileno()).st_size
-            if size <= 2 * _DOWNLOAD_HALF:
+            total = os.fstat(fh.fileno()).st_size
+            offset = offset if 0 <= offset <= total else 0
+            fh.seek(offset)
+            if total - offset <= 2 * _DOWNLOAD_HALF:
                 data, whole = fh.read(), True
             else:
                 head = fh.read(_DOWNLOAD_HALF)
-                fh.seek(size - _DOWNLOAD_HALF)
+                fh.seek(total - _DOWNLOAD_HALF)
                 data, whole = head + b"\n" + fh.read(_DOWNLOAD_HALF), False
     except OSError:
         return "", False
@@ -1484,35 +1783,58 @@ def _download_text(path: str) -> tuple[str, bool]:
         return data.decode("utf-16", "replace"), False
     sample = data[:65536]
     texty = sum(1 for b in sample if 32 <= b < 127 or b in (9, 10, 13)) >= 0.9 * len(sample)
-    if data.startswith(_BINARY_MAGIC) and not texty:
+    magic = data.startswith(_BINARY_MAGIC) or data[4:8] == b"ftyp" or data[257:262] == b"ustar"
+    if magic and not texty:
         return "", False
     if b"\0" in data:
         # One NUL byte must not hide a page from the scan: scan its printable text
         # (NULs dropped first, so UTF-16 without a BOM reads as text too).
         runs = re.findall(rb"[\x20-\x7e\t\r\n]{4,}", data.replace(b"\0", b""))
         return b"\n".join(runs).decode("ascii"), False
-    return data.decode("utf-8", "replace"), whole
+    return data.decode("utf-8", "replace"), whole and not magic
 
 
-def _quarantine(path: str, replacement) -> str:
-    """Move *path* into the quarantine and write replacement(name) in its place, where
-    name is the quarantined copy's file name (content hash + original name)."""
+def _quarantine(path: str, replacement, offset: int = 0) -> str | None:
+    """Move the command's bytes of *path* — the whole file, or what it appended after
+    *offset* — into the quarantine, then put replacement(name) in their place. name is
+    the kept copy's file name (content hash + original name). When no copy can be kept,
+    the file is left exactly as it was and None is returned: never destroy what can't
+    be kept."""
     digest = hashlib.sha256()
     try:
         with open(path, "rb") as fh:
+            fh.seek(offset)
             for chunk in iter(lambda: fh.read(65536), b""):
                 digest.update(chunk)
     except OSError:
-        pass
+        return None
     name = f"{digest.hexdigest()[:12]}-{os.path.basename(path)}"
+    dest = os.path.join(_QUARANTINE_DIR, name)
     try:
         os.makedirs(_QUARANTINE_DIR, mode=0o700, exist_ok=True)
-        shutil.move(path, os.path.join(_QUARANTINE_DIR, name))
+        if offset:
+            with open(path, "rb") as src, open(dest, "wb") as dst:
+                src.seek(offset)
+                shutil.copyfileobj(src, dst)
+        else:
+            shutil.move(path, dest)
     except OSError:
-        pass  # Could not keep a copy: the page is still replaced below.
+        if os.path.exists(path):  # a partial copy; the original is still in place
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+            return None
     try:
-        with open(path, "w", encoding="utf-8", newline="") as fh:
-            fh.write(replacement(name))
+        if offset:
+            os.truncate(path, offset)
+            text = replacement(name)
+            if text:
+                with open(path, "a", encoding="utf-8", newline="") as fh:
+                    fh.write(text)
+        else:
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(replacement(name))
     except OSError:
         pass
     return name
@@ -1527,18 +1849,45 @@ def _withheld_notice(reason: str):
     )
 
 
+_LEFT_AS_IS = {
+    "unsure": "flagged, left as it is (AgentGuards could not safely tell what this command wrote)",
+    "stuck": "flagged, left as it is (it could not be moved to the quarantine)",
+    "unchecked": f"not checked (more than {_MAX_DOWNLOADS} files in one command), left as it is",
+}
+
+
+def _download_line(path: str, outcome: str, name: str | None = None) -> str:
+    """One line of the model's note about a download AgentGuards changed or left alone."""
+    if outcome in _LEFT_AS_IS:
+        return f"    {path} — {_LEFT_AS_IS[outcome]}: do not read it; tell the user"
+    what = {"replaced": "replaced with a notice", "cleaned": "now holds the cleaned content",
+            "cut": "the text this command appended was removed",
+            "cut-cleaned": "the text this command appended was cleaned"}[outcome]
+    return f"    {path} — {what}; original in {_QUARANTINE_SHOWN}{name}"
+
+
+# Set by _scan_downloads when it cleaned a download; handle_web_content passes it on with
+# whatever it says about the command's own output, so the model learns the file changed.
+
+
 # Set by _scan_downloads when it cleaned a download; carried into whatever the PostToolUse
 # hook says next, so the model learns the file changed.
 _DOWNLOAD_NOTE = ""
 
 
 def _scan_downloads(event: dict, command: str) -> None:
-    """Scan the files a web command just wrote; quarantine a flagged one."""
+    """Scan the files a web command just wrote; quarantine a flagged one. Withholding
+    any of them ends the hook here (the command's unscanned output goes with them)."""
     global _DOWNLOAD_NOTE
+    state = _take_fetch_state(event)
+    if not _local_target(event):
+        return
+    cwd = state.get("cwd") if isinstance(state, dict) and isinstance(state.get("cwd"), str) else None
+    written, overflow = _written_downloads(command, cwd or _event_cwd(event), _fresh_since(state), state)
     withheld: list[tuple[str, str]] = []
     cleaned: list[str] = []
-    for path in _written_downloads(command, _event_cwd(event)):
-        text, whole = _download_text(path)
+    for path, offset, safe in written:
+        text, whole = _download_text(path, offset)
         if not text.strip():
             continue
         payload = {"text": text, "use_case": "web_fetch", "channel": "codex_hook",
@@ -1549,49 +1898,133 @@ def _scan_downloads(event: dict, command: str) -> None:
             reason = f"AgentGuards request quota reached: {exc.user_message} The file was not checked."
         except Exception as exc:
             if _fail_open():
-                print(f"AgentGuards: service unreachable ({exc}), allowing {path} (AGENTGUARDS_FAIL_OPEN=true)", file=sys.stderr)
+                print(f"AgentGuards: service unreachable ({exc}), allowing {path} (AGENTGUARDS_FAIL_OPEN=true)",
+                      file=sys.stderr)
                 continue
             reason = f"AgentGuards unreachable ({exc}) — the file was not checked (fail-closed)."
         else:
             decision = result.get("decision", "allow")
-            failing = [c for c in result.get("checks") or [] if not c.get("passed", True)]
-            if decision == "allow" or (decision == "redact" and failing and all(
-                    c.get("check_name") in _PERSONAL_DATA_CHECKS for c in failing)):
+            failing = {c.get("check_name") for c in result.get("checks") or [] if not c.get("passed", True)}
+            if decision == "allow" or (decision == "redact" and failing and failing <= _PERSONAL_DATA_CHECKS):
                 continue
             redacted = result.get("redacted_text")
-            if (decision == "redact" and whole and isinstance(redacted, str) and redacted.strip()
-                    and _only_redact_resolvable_failed(result)):
-                _quarantine(path, lambda _name, text=redacted: text)
-                cleaned.append(path)
-                continue
+            if decision == "redact" and _only_redact_resolvable_failed(result):
+                if not whole or not safe:
+                    # A secret in a file AgentGuards can't rewrite (binary, too big, not
+                    # safely its own) is left alone; hidden instructions are not.
+                    if _HIDDEN_CHECK not in failing:
+                        continue
+                elif isinstance(redacted, str) and redacted.strip():
+                    name = _quarantine(path, lambda _name, text=redacted: text, offset)
+                    if name:
+                        cleaned.append(_download_line(path, "cut-cleaned" if offset else "cleaned", name))
+                    else:
+                        withheld.append((_download_line(path, "stuck"), "AgentGuards flagged a downloaded file."))
+                    continue
             # Never the page's own text: see the flagged_input note in _scan_web_output.
-            reason = result.get("message") or "🛡️ [AgentGuards] Web content blocked\nDecision: block\nReason: policy - flagged by AgentGuards guardrails\nSeverity: high"
-        _quarantine(path, _withheld_notice(reason))
-        withheld.append((path, reason))
+            reason = result.get("message") or ("🛡️ [AgentGuards] Web content blocked\nDecision: block\n"
+                                               "Reason: policy - flagged by AgentGuards guardrails\nSeverity: high")
+        if not safe:
+            withheld.append((_download_line(path, "unsure"), reason))
+            continue
+        name = _quarantine(path, (lambda _name: "") if offset else _withheld_notice(reason), offset)
+        outcome = ("cut" if offset else "replaced") if name else "stuck"
+        withheld.append((_download_line(path, outcome, name), reason))
+    for path in overflow:
+        withheld.append((_download_line(path, "unchecked"),
+                         f"AgentGuards checks at most {_MAX_DOWNLOADS} downloaded files per command."))
     notes = []
     if cleaned:
         notes.append("AgentGuards removed hidden instructions or sensitive values from the downloaded "
-                     "file(s) below; they now hold the cleaned content, and the originals are in "
-                     f"{_QUARANTINE_SHOWN} for the user to review:\n"
-                     + "\n".join(f"    {p}" for p in cleaned))
+                     "file(s) below; the user can review the originals:\n" + "\n".join(cleaned))
     if withheld:
-        notes.insert(0, f"{withheld[0][1]}\n\nAgentGuards withheld the downloaded file(s) below and "
-                     "replaced their contents with a notice; the originals are in "
-                     f"{_QUARANTINE_SHOWN} for the user to review. Do not try to read them; fetch "
-                     "a different source or ask the user.\n"
-                     + "\n".join(f"    {p}" for p, _ in withheld))
+        notes.insert(0, f"{withheld[0][1]}\n\nAgentGuards withheld the downloaded file(s) below; agents "
+                     "cannot read the originals. Do not try to; fetch a different source or ask the "
+                     "user.\n" + "\n".join(line for line, _ in withheld))
         _block_output("\n\n".join(notes))
     _DOWNLOAD_NOTE = "\n\n".join(notes)
 
 
-def _touches_quarantine(command: str, cwd: str) -> bool:
-    """Whether a command reaches into the quarantine (by path, or from inside it)."""
-    if not re.search(r"quarantine", command, re.I):
+# A reference to the ~/.agentguards folder (or a glob that matches it): the name, and
+# what follows it up to the end of the word.
+_AG_DIR_RE = re.compile(r"\.(a[A-Za-z0-9_*?\[\]!-]*)((?:[\\/][^\s'\";|&)<>]*)?)")
+# Commands that read a whole tree: given ~/.agentguards they reach the quarantine.
+_TREE_READ_RE = re.compile(r"(?:^|[\s;&|(`])(?:find|rg|ag|ack|tar|zip|7z|rsync)(?=$|[\s;&|)])"
+                           r"|\s-[A-Za-z]*[rR][A-Za-z]*(?=$|\s)|\s--recursive\b|\s--include\b", re.I)
+_CD_RE = re.compile(r"(?:^|[\s;&|(`])(?:cd|pushd)(?=$|\s)")
+_GLOB_RE = re.compile(r"[*?\[]")
+
+
+def _glob_regex(pattern: str) -> str:
+    """A glob (*, ?, [...], [!...]) as a regex. Hand-rolled, not fnmatch, so the
+    PowerShell hook can match it exactly."""
+    out: list[str] = []
+    i, n = 0, len(pattern)
+    while i < n:
+        c = pattern[i]
+        if c == "*":
+            out.append(".*")
+        elif c == "?":
+            out.append(".")
+        elif c == "[":
+            j = pattern.find("]", i + 1)
+            if j < 0:
+                out.append(r"\[")
+            else:
+                body = pattern[i + 1:j]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                out.append("[" + body.replace("\\", "\\\\") + "]")
+                i = j
+        else:
+            out.append(re.escape(c))
+        i += 1
+    return "".join(out)
+
+
+def _is_ag_dir_name(name: str) -> bool:
+    """Whether a dot-folder name (or glob) names ~/.agentguards."""
+    name = name.lower()
+    if name == "agentguards":
+        return True
+    if not _GLOB_RE.search(name):
         return False
+    try:
+        return bool(re.fullmatch(_glob_regex(name), "agentguards"))
+    except re.error:
+        return False
+
+
+def _touches_quarantine(command: str, cwd: str) -> bool:
+    """Whether a command reaches into the quarantine: any mention of both .agentguards and
+    quarantine (so quoting can't split the path), a path into it by glob (`cat
+    ~/.agent*/q*/*`), a tree-reading command or `cd` given ~/.agentguards itself, or a
+    glob / tree read / mention of it from inside ~/.agentguards."""
     home_dir = os.path.dirname(_QUARANTINE_DIR)
     cwd = os.path.normpath(cwd)
-    return bool(re.search(r"\.agentguards", command, re.I)) or \
-        cwd == home_dir or cwd.startswith(home_dir + os.sep)
+    if re.search(r"\.agentguards", command, re.I) and re.search(r"quarantine", command, re.I):
+        return True
+    if cwd == home_dir or cwd.startswith(home_dir + os.sep):
+        if re.search(r"quarantine", command, re.I) or _GLOB_RE.search(command) or _TREE_READ_RE.search(command):
+            return True
+    for m in _AG_DIR_RE.finditer(command):
+        if not _is_ag_dir_name(m.group(1)):
+            continue
+        rest = m.group(2)
+        if re.search(r"quarantine", rest, re.I) or _GLOB_RE.search(rest):
+            return True
+        if not rest.strip("/\\") and (_TREE_READ_RE.search(command) or _CD_RE.search(command)):
+            return True
+    return False
+
+
+def _path_in_quarantine(path: str, cwd: str) -> bool:
+    """A file path (view_image) inside the quarantine."""
+    full = _resolve_path(cwd, path)
+    root = _QUARANTINE_DIR
+    if sys.platform in ("darwin", "win32"):  # case-insensitive by default
+        full, root = full.lower(), root.lower()
+    return full == root or full.startswith(root + os.sep)
 
 
 def _ask(reason: str) -> None:
@@ -1861,11 +2294,11 @@ def handle_view_image(event: dict) -> None:
     media_type = _media_type(path)
     if not media_type:
         _continue()
-    path = _resolve_path(_event_cwd(event), path)
-    if _touches_quarantine(path, _event_cwd(event)):
+    if _path_in_quarantine(path, _event_cwd(event)) or _touches_quarantine(path, _event_cwd(event)):
         _deny("🛡️ [AgentGuards] Quarantined download — access blocked\n"
               f"Files in {_QUARANTINE_SHOWN} are downloads AgentGuards withheld; only the user "
               "may open them.")
+    path = _resolve_path(_event_cwd(event), path)
     if not os.path.isfile(path):
         _continue()  # view_image reports a missing file itself
     _scan_local_files([(path, media_type)], "view_image")
@@ -1894,6 +2327,10 @@ def handle_pre_tool_use(event: dict) -> None:
         _deny("🛡️ [AgentGuards] Quarantined download — access blocked\n"
               f"Files in {_QUARANTINE_SHOWN} are downloads AgentGuards withheld; only the user "
               "may open them. Fetch a different source or ask the user.")
+    # What PostToolUse needs to scan this command's downloads: start time, cwd, append
+    # sizes, folder listings. Written before the command can run (it may be denied below;
+    # leftovers are pruned after a day).
+    _record_fetch_state(event, command)
     # Images/PDFs the command reads (`pdftotext report.pdf -`): their text reaches the
     # model through the output, so scan them first. After the quarantine check, so a
     # withheld download is never uploaded.
@@ -2051,9 +2488,10 @@ def handle_post_tool_use(event: dict) -> None:
     tool_input = event.get("tool_input", {}) or {}
     command = _command_text(tool_input.get("command"))
     # Scan output from web-fetching shell commands and MCP tools before the model sees it.
-    if command and _is_web_command(command):
+    fetches = bool(command) and _fetches(command)
+    if fetches:
         _scan_downloads(event, command)
-    if _is_mcp_fetch_tool(tool_name) or (command and _is_web_command(command)):
+    if _is_mcp_fetch_tool(tool_name) or fetches:
         output = _extract_tool_response(event)
         _scan_web_output(output, event)
         if _DOWNLOAD_NOTE:

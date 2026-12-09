@@ -47,8 +47,14 @@ command just wrote are scanned too, since a later `cat`, `grep -r` or editor wou
 otherwise read them unchecked. A flagged file is **rewritten in place** — with the
 cleaned page when only hidden instructions or secrets were removed, otherwise with a
 short "withheld by AgentGuards" notice — and the original is moved to
-`~/.agentguards/quarantine/` for you to review. Commands that reach into that folder are
-denied. Personal data alone (a byline, a maintainer's name) never quarantines a file.
+`~/.agentguards/quarantine/` for you to review. For `>> file`, `tee -a`, `Add-Content` and
+`Out-File -Append` only what the command added is checked, and only that is removed. A file
+is changed only when AgentGuards is sure the command wrote it and has kept the original;
+otherwise it is left as it is and Codex is told not to read it. Commands that reach into
+that folder are denied. Personal data alone (a byline, a maintainer's name) never
+quarantines a file. Not covered yet: other download tools (`aria2c`, HTTPie), `wget -r` /
+`-i`, commands run through `bash -c` or `xargs`, and downloads left running in the
+background.
 
 The hook is a self-contained script — no build step, no native binary. On Linux
 and macOS it is Python (3.9+, already present on most systems); on Windows Codex

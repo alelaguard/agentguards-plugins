@@ -1,0 +1,9 @@
+# Changelog
+
+## 0.2.28
+
+**Security fix: update recommended.**
+
+- Downloaded files are checked more reliably. A file saved with the website's own date (`wget`, `curl -R`) was skipped as old; it is now checked. So are downloads made inside `( … )`, `if`/`for`/`while`, after `cd dir &&`, across lines split with `\`, or into a name held in a variable.
+- Your own files are safe. For `>> file`, `tee -a`, `Add-Content` and `Out-File -Append`, only what the command added is checked, and only that is removed; before, a flagged addition replaced the whole file. A file is changed only when AgentGuards is sure the command wrote it and has kept the original in `~/.agentguards/quarantine/`; otherwise it is left as it is and Codex is told not to read it.
+- Found while fixing the same class of issue in the Claude Code plugin, reported by [kta1kri](https://github.com/kta1kri).
