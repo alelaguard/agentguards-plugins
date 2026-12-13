@@ -681,10 +681,19 @@ def handle_user_prompt(event: dict) -> None:
     _continue()
 
 
+def _shell_command(tool_name: str, tool_input: dict):
+    """The tool call's shell command, or None. apply_patch is a file edit: Codex
+    carries the patch text in "command", and screening it as a shell command denied
+    documentation that mentions "shutdown". It goes to the code scan instead."""
+    if tool_name in _WRITE_TOOL_NAMES:
+        return None
+    return tool_input.get("command")
+
+
 def handle_pre_tool_use(event: dict) -> None:
     tool_name = event.get("tool_name", "")
     tool_input = event.get("tool_input", {}) or {}
-    command = tool_input.get("command")
+    command = _shell_command(tool_name, tool_input)
     session_id = event.get("session_id", "")
     if not command:
         _continue()
@@ -736,7 +745,7 @@ def handle_permission_request(event: dict) -> None:
     # makes the call at Codex's normal prompt.
     tool_name = event.get("tool_name", "")
     tool_input = event.get("tool_input", {}) or {}
-    command = tool_input.get("command")
+    command = _shell_command(tool_name, tool_input)
     session_id = event.get("session_id", "")
     # Only shell commands go through the action authorizer; defer apply_patch / MCP
     # tool approvals to Codex's normal prompt.
@@ -787,8 +796,11 @@ _CODE_SCAN_TIMEOUT = 8
 
 def _extract_write_content(tool_input: dict) -> tuple[str | None, str]:
     file_path = tool_input.get("file_path") or tool_input.get("path")
-    for key in ("patch", "input", "diff", "content"):
+    # "command" is where Codex puts apply_patch's patch text.
+    for key in ("patch", "input", "diff", "content", "command"):
         value = tool_input.get(key)
+        if isinstance(value, list):
+            value = " ".join(str(p) for p in value)
         if isinstance(value, str) and value:
             return file_path, value
     return file_path, ""
@@ -832,7 +844,7 @@ def _scan_code(tool_input: dict) -> None:
 def handle_post_tool_use(event: dict) -> None:
     tool_name = event.get("tool_name", "")
     tool_input = event.get("tool_input", {}) or {}
-    command = tool_input.get("command")
+    command = _shell_command(tool_name, tool_input)
     # Scan output from web-fetching shell commands before the model sees it.
     if command and _is_fetch_command(command):
         _scan_web_output(_extract_tool_response(event))

@@ -620,7 +620,7 @@ function Read-Event {
 # --- Codex-specific ---------------------------------------------------------------------
 
 # This plugin's version (must equal plugin.json; a test checks), sent as codex/ps1/<version>.
-$PluginVersion = '0.2.28'
+$PluginVersion = '0.2.29'
 $script:ClientName = 'codex/ps1/' + $PluginVersion
 # (_setting(...) or default), as in the Python hook: unset or EMPTY means the default.
 $script:AgentGuardsUrl = Get-ResolvedUrl
@@ -2105,6 +2105,9 @@ function Get-ToolContext($Evt) {
     $toolInput = Get-Prop $Evt 'tool_input'
     if (-not (Test-PyTruthy $toolInput)) { $toolInput = $null }
     $raw = Get-Prop $toolInput 'command'
+    # apply_patch is a file edit, not a shell command: Codex carries the patch text in
+    # 'command'. Never screen it as one (mirrors _shell_command); Invoke-CodeScan reads it.
+    if ((Get-Prop $Evt 'tool_name') -ceq 'apply_patch') { $raw = $null }
     $sid = Get-Prop $Evt 'session_id' ''
     if ($null -eq $sid) { $sid = '' }
     $tool = Get-Prop $Evt 'tool_name' ''
@@ -2354,8 +2357,10 @@ function Invoke-CodeScan($ToolInput) {
     $filePath = Get-Prop $ToolInput 'file_path'
     if (-not (Test-PyTruthy $filePath)) { $filePath = Get-Prop $ToolInput 'path' }
     $content = ''
-    foreach ($k in @('patch', 'input', 'diff', 'content')) {
+    # 'command' is where Codex puts apply_patch's patch text (mirrors _extract_write_content).
+    foreach ($k in @('patch', 'input', 'diff', 'content', 'command')) {
         $v = Get-Prop $ToolInput $k
+        if ($k -ceq 'command') { $v = Get-CommandText $v }
         if ($v -is [string] -and $v.Length -gt 0) { $content = $v; break }
     }
     if ($content.Trim().Length -eq 0) { return }

@@ -51,14 +51,12 @@ run. Don't present your own judgement as an AgentGuards verdict.
 ## Signing in
 
 The tools work only after the user connects their AgentGuards account, once:
+open the MCP menu in Claude Code, select **agentguards** (it shows "needs
+authentication"), choose **Authenticate** and approve in the browser. Users
+without an account can create a free one from the sign-in page.
 
-1. Run `/mcp`.
-2. Select **agentguards** (it shows "needs authentication").
-3. Choose **Authenticate** and approve in the browser. No account yet? Create a
-   free one at https://agentguards.co/sign-up first.
-
-If a call still says sign-in is required after that, the user can open `/mcp`
-again and choose **Reconnect** for agentguards, or restart Claude Code.
+If a call still says sign-in is required after that, the user can choose
+**Reconnect** for agentguards in the same menu, or restart Claude Code.
 
 ## What this plugin is not
 

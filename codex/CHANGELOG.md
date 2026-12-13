@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.29
+
+- File edits are no longer checked as shell commands. Codex sends an `apply_patch` edit in the same field as a shell command, so a documentation change that mentioned a word like "shutdown" was blocked as a destructive command. Edits now go to the code and secret scan instead; shell commands are checked exactly as before.
+- The code scan now finds `apply_patch` edits. It looked for the patch in the wrong field and skipped them.
+
 ## 0.2.28
 
 **Security fix: update recommended.**

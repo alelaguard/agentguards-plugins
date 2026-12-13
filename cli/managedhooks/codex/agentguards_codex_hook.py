@@ -25,9 +25,10 @@ and never reaches a hook.
 apply_patch (Codex's file-edit tool) content is scanned the same way via
 /v1/code/scan for SAST findings and secrets — a paid, opt-in feature (off by
 default), so most tenants get a quiet 403 treated as allow, not a block.
-NOTE: apply_patch's tool_input field name for the patch body is inferred
-(tried: patch/input/diff/content) — verify against a real Codex session
-before relying on this in production.
+apply_patch is never screened as a shell command: Codex carries the patch text in
+"command", which once got documentation mentioning "shutdown" denied as destructive.
+NOTE: the field holding the patch body is inferred (tried: patch/input/diff/content/
+command) — verify against a real Codex session.
 
 Setup:
     1. Save this file as ~/.codex/agentguards_codex_hook.py
@@ -195,7 +196,7 @@ def _resolve_url() -> str:
 AGENTGUARDS_URL = _resolve_url()
 # This plugin's version, sent with every request ("codex/py/<version>") so the API
 # can tell an outdated plugin how to update. Must equal plugin.json (a test checks).
-_PLUGIN_VERSION = "0.2.28"
+_PLUGIN_VERSION = "0.2.29"
 
 # Per-session approval cache. A command reaching PostToolUse actually ran (= it
 # was approved), so we remember its binaries keyed by session_id and skip
@@ -2305,10 +2306,22 @@ def handle_view_image(event: dict) -> None:
     _continue()
 
 
+def _shell_command(tool_name: str, tool_input: dict):
+    """The tool call's shell command, raw (string or argv list), or None.
+
+    apply_patch is a file edit, not a shell command: Codex carries the patch text in
+    its "command" field, so without this a Markdown patch mentioning "shutdown" was
+    screened as a destructive shell command and denied. Its content goes to the code
+    scan in PostToolUse instead (see _extract_write_content)."""
+    if tool_name in _WRITE_TOOL_NAMES:
+        return None
+    return tool_input.get("command")
+
+
 def handle_pre_tool_use(event: dict) -> None:
     tool_name = event.get("tool_name", "")
     tool_input = event.get("tool_input", {}) or {}
-    raw_command = tool_input.get("command")
+    raw_command = _shell_command(tool_name, tool_input)
     command = _command_text(raw_command)
     session_id = event.get("session_id", "")
     # Web scan v2: stop a fetch whose URL carries a secret, targets a cloud metadata
@@ -2389,7 +2402,7 @@ def handle_permission_request(event: dict) -> None:
     # makes the call at Codex's normal prompt.
     tool_name = event.get("tool_name", "")
     tool_input = event.get("tool_input", {}) or {}
-    raw_command = tool_input.get("command")
+    raw_command = _shell_command(tool_name, tool_input)
     command = _command_text(raw_command)
     session_id = event.get("session_id", "")
     # Only shell commands go through the action authorizer; defer apply_patch / MCP
@@ -2441,8 +2454,13 @@ _CODE_SCAN_TIMEOUT = 8
 
 def _extract_write_content(tool_input: dict) -> tuple[str | None, str]:
     file_path = tool_input.get("file_path") or tool_input.get("path")
-    for key in ("patch", "input", "diff", "content"):
+    # "command" is where Codex puts apply_patch's patch text (an argv list such as
+    # ["apply_patch", "*** Begin Patch ..."] is joined). Without it the scan saw no
+    # content and skipped every patch.
+    for key in ("patch", "input", "diff", "content", "command"):
         value = tool_input.get(key)
+        if key == "command":
+            value = _command_text(value)
         if isinstance(value, str) and value:
             return file_path, value
     return file_path, ""
@@ -2486,7 +2504,7 @@ def _scan_code(tool_input: dict) -> None:
 def handle_post_tool_use(event: dict) -> None:
     tool_name = event.get("tool_name", "")
     tool_input = event.get("tool_input", {}) or {}
-    command = _command_text(tool_input.get("command"))
+    command = _command_text(_shell_command(tool_name, tool_input))
     # Scan output from web-fetching shell commands and MCP tools before the model sees it.
     fetches = bool(command) and _fetches(command)
     if fetches:
