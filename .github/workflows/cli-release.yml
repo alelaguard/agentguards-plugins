@@ -38,7 +38,11 @@ jobs:
               go build -trimpath -ldflags "-s -w -X main.version=${version}" -o "$out" .
           done
           cp install.sh install.ps1 dist/
-          (cd dist && sha256sum agentguards_* install.sh install.ps1 > SHA256SUMS)
+          # IT deploy scripts (Intune, Jamf, Linux) for the company install: see deploy/README.md
+          cp ../deploy/deploy-agentguards.sh ../deploy/detect-agentguards.sh \
+             ../deploy/deploy-agentguards.ps1 ../deploy/detect-agentguards.ps1 dist/
+          (cd dist && sha256sum agentguards_* install.sh install.ps1 \
+             deploy-agentguards.sh detect-agentguards.sh deploy-agentguards.ps1 detect-agentguards.ps1 > SHA256SUMS)
           cat dist/SHA256SUMS
       - name: Publish
         env:
@@ -47,4 +51,4 @@ jobs:
         run: |
           gh release create "$TAG" cli/dist/* \
             --title "agentguards CLI ${TAG#cli-v}" \
-            --notes "Install: \`curl -fsSL https://agentguards.co/install.sh | sh\` (macOS/Linux) or \`irm https://agentguards.co/install.ps1 | iex\` (Windows). Checksums in SHA256SUMS."
+            --notes "Install: \`curl -fsSL https://agentguards.co/install.sh | sh\` (macOS/Linux) or \`irm https://agentguards.co/install.ps1 | iex\` (Windows). Rolling out to a team with Intune, Jamf or a script: the deploy-agentguards and detect-agentguards files, see deploy/README.md. Checksums in SHA256SUMS."

@@ -851,3 +851,11 @@ func mustRead(t *testing.T, p string) []byte {
 	}
 	return b
 }
+
+func TestWindowsPermissionCheckDropsPSModulePath(t *testing.T) {
+	got := withoutPSModulePath([]string{"PATH=/bin", "PSModulePath=C:\\pwsh7\\Modules", "psmodulepath=x", "PSModulePathX=keep"})
+	want := []string{"PATH=/bin", "PSModulePathX=keep"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}

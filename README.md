@@ -90,6 +90,10 @@ codex plugin add agentguards-codex@agentguards-codex
 Then set `AGENTGUARDS_API_KEY` as above.
 </details>
 
+**Rolling out to a whole team?** On a Team plan, IT can put managed hooks on every laptop
+with Intune, Jamf or a root script. Developers can't switch those hooks off in their settings,
+and each laptop gets its own key. See [deploy/](./deploy/README.md).
+
 Full configuration per agent: [Claude Code](./claude/README.md) · [Codex](./codex/README.md) ·
 [Gemini CLI](./gemini/README.md) · [Copilot CLI](./copilot/README.md) · [OpenCode](./opencode/README.md)
 

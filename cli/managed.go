@@ -1165,7 +1165,7 @@ try { $ok += @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object { $_.SI
 $sid = [Security.Principal.SecurityIdentifier]
 foreach ($p in ($env:AG_PATHS -split "\n")) {
   if (-not $p -or -not (Test-Path -LiteralPath $p)) { continue }
-  try { $a = Get-Acl -LiteralPath $p } catch { "$p` + "`t" + `couldn't read its permissions"; continue }
+  try { $a = Get-Acl -LiteralPath $p } catch { "$p` + "`t" + `couldn't read its permissions: $($_.Exception.Message)"; continue }
   $who = @()
   if ($ok -notcontains $a.GetOwner($sid).Value) { $who += "owner $($a.Owner)" }
   foreach ($r in $a.GetAccessRules($true, $true, $sid)) {
@@ -1179,9 +1179,24 @@ foreach ($p in ($env:AG_PATHS -split "\n")) {
 }
 'AGDONE'`
 
+// withoutPSModulePath drops PSModulePath from env. Started from PowerShell 7 (an admin's
+// shell, a CI step), we inherit its module path, and Windows PowerShell 5.1 then loads
+// 7's Microsoft.PowerShell.Security and Get-Acl fails for every path. Unset, 5.1 builds
+// its own default path.
+func withoutPSModulePath(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if k, _, _ := strings.Cut(kv, "="); strings.EqualFold(k, "PSModulePath") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 func winUnsafe(paths []string) []string {
 	cmd := exec.Command(winTool("powershell"), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", winUnsafePS)
-	cmd.Env = append(os.Environ(), "AG_PATHS="+strings.Join(paths, "\n"))
+	cmd.Env = append(withoutPSModulePath(os.Environ()), "AG_PATHS="+strings.Join(paths, "\n"))
 	b, err := cmd.Output()
 	text := strings.ReplaceAll(string(b), "\r", "")
 	if err != nil || !strings.Contains(text, "AGDONE") {
