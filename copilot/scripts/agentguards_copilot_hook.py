@@ -174,6 +174,7 @@ def _post(path: str, payload: dict, *, timeout: int = 10) -> dict:
         headers={
             "Content-Type": "application/json",
             "X-API-Key": _api_key(),
+            "X-AgentGuards-Off": "step-aside",  # we honour _not_checked (see there)
             "X-AgentGuards-Client": "copilot-cli/py",
         },
         method="POST",
@@ -291,6 +292,22 @@ def _ask(reason: str) -> None:
 def _deny(reason: str) -> None:
     print(json.dumps({"permissionDecision": "deny", "permissionDecisionReason": reason}))
     sys.exit(0)
+
+
+def _not_checked(result: dict) -> bool:
+    """True when nothing was checked (checks off, or free checks used up), so the
+    server's answer is not a verdict.
+
+    Answering "allow" here would skip the agent's OWN permission prompt: turning
+    AgentGuards off would approve every command. Off means we make no decision. An
+    approval remembered from earlier must not answer for an unchecked command either.
+    """
+    meta = result.get("metadata")
+    return isinstance(meta, dict) and (
+        meta.get("governance_disabled") is True
+        or meta.get("protection_paused") is True
+        or meta.get("unscreened") is True
+    )
 
 
 def _allow_tool(reason: str) -> None:
@@ -471,6 +488,18 @@ def _mark_pending(session_id: str, command: str) -> None:
         "pending": pending,
         "ts": time.time(),
     }
+    _write_approvals(data)
+
+
+def _drop_pending(session_id: str, command: str) -> None:
+    """Forget that the user was asked about this command. It may now run unasked (nothing
+    was checked), so its running would no longer prove they approved it."""
+    data = _load_approvals()
+    entry = data.get(session_id) or {}
+    if _command_key(command) not in (entry.get("pending") or {}):
+        return
+    pending = {k: v for k, v in entry["pending"].items() if k != _command_key(command)}
+    data[session_id] = {**entry, "v": _APPROVALS_VERSION, "pending": pending, "ts": time.time()}
     _write_approvals(data)
 
 
@@ -907,6 +936,9 @@ def handle_pre_tool_use(event: dict) -> None:
 
 Reason: {reason} (risk: {risk})"""
         )
+    if _not_checked(result):
+        _drop_pending(session_id, command)
+        sys.exit(0)  # no decision: Copilot's own permissions apply
     if decision == "allow":
         _allow_tool("AgentGuards: safe baseline")
     binaries = _command_binaries(command)

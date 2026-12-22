@@ -291,6 +291,7 @@ function Invoke-AgentGuards([string]$Path, $Payload, [int]$TimeoutSec = 10) {
     $request.Accept = 'application/json'
     $request.Headers.Add('X-API-Key', $script:ApiKey)
     $request.Headers.Add('X-AgentGuards-Client', $script:ClientName)
+    $request.Headers.Add('X-AgentGuards-Off', 'step-aside')
     $request.Timeout = $TimeoutSec * 1000
     $request.ReadWriteTimeout = $TimeoutSec * 1000
     $status = 0; $text = ''
@@ -552,6 +553,20 @@ function Set-Pending([string]$SessionId, [string]$Command) {
     Write-Approvals $data
 }
 
+# Nothing was checked, so the command may run unasked (mirrors _drop_pending).
+function Remove-Pending([string]$SessionId, [string]$Command) {
+    if ([string]::IsNullOrEmpty($SessionId) -or [string]::IsNullOrEmpty($Command)) { return }
+    $data = Read-Approvals
+    if (-not $data.ContainsKey($SessionId)) { return }
+    $entry = $data[$SessionId]
+    $key = Get-CommandKey $Command
+    if (-not $entry.pending.ContainsKey($key)) { return }
+    $pending = [System.Collections.Generic.Dictionary[string, string[]]]::new([System.StringComparer]::Ordinal)
+    foreach ($k in $entry.pending.Keys) { if ($k -cne $key) { $pending[$k] = $entry.pending[$k] } }
+    $data[$SessionId] = @{ binaries = $entry.binaries; pending = $pending; ts = (Get-NowSeconds) }
+    Write-Approvals $data
+}
+
 # The command ran; if a human was asked about it, it was approved (mirrors _redeem_pending).
 function Complete-Pending([string]$SessionId, [string]$Command) {
     if ([string]::IsNullOrEmpty($SessionId) -or [string]::IsNullOrEmpty($Command)) { return }
@@ -620,7 +635,7 @@ function Read-Event {
 # --- Codex-specific ---------------------------------------------------------------------
 
 # This plugin's version (must equal plugin.json; a test checks), sent as codex/ps1/<version>.
-$PluginVersion = '0.2.29'
+$PluginVersion = '0.2.30'
 $script:ClientName = 'codex/ps1/' + $PluginVersion
 # (_setting(...) or default), as in the Python hook: unset or EMPTY means the default.
 $script:AgentGuardsUrl = Get-ResolvedUrl
@@ -734,6 +749,15 @@ function Exit-Deny([string]$Reason) {
             }
         })
     exit 0
+}
+
+# True when nothing was checked (checks off, or free checks used up): not a verdict.
+# Mirrors _not_checked in the Python hook.
+function Test-NotChecked($Result) {
+    $meta = Get-Prop $Result 'metadata'
+    return (((Get-Prop $meta 'governance_disabled') -is [bool]) -and (Get-Prop $meta 'governance_disabled')) -or
+        (((Get-Prop $meta 'protection_paused') -is [bool]) -and (Get-Prop $meta 'protection_paused')) -or
+        (((Get-Prop $meta 'unscreened') -is [bool]) -and (Get-Prop $meta 'unscreened'))
 }
 
 function Exit-PermissionAllow {
@@ -2327,6 +2351,7 @@ function Invoke-PreToolUse($Evt) {
     $reason = Get-Message $result 'reason' $DefaultCommandPanel
     $shown = Get-Shown $ctx.Command
     if ($decision -ceq 'deny') { Exit-Deny "$reason`n`n    $shown" }
+    if (Test-NotChecked $result) { Remove-Pending $ctx.Session $ctx.Command; Exit-Continue }
     if ($decision -ceq 'allow') { Exit-Continue }
     if (Test-AllApproved (Get-CommandBinaries $ctx.Command) $ctx.Session) { Exit-Continue }
     Exit-Ask "$reason`n`n    $shown"
@@ -2347,6 +2372,7 @@ function Invoke-PermissionRequest($Evt) {
     $reason = Get-Message $result 'reason' $DefaultCommandPanel
     $shown = Get-Shown $ctx.Command
     if ($decision -ceq 'deny') { Exit-PermissionDeny "$reason`n`n    $shown" }
+    if (Test-NotChecked $result) { Remove-Pending $ctx.Session $ctx.Command; Exit-Continue }  # also not from an earlier approval: Codex asks as usual
     if (Test-AllApproved (Get-CommandBinaries $ctx.Command) $ctx.Session) { Exit-PermissionAllow }
     Set-Pending $ctx.Session $ctx.Command
     if ($decision -cne 'allow') { Write-Err "$reason`n`n    $shown" }

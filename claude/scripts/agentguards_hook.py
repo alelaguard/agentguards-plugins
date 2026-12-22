@@ -255,7 +255,7 @@ def _resolve_url() -> str:
 AGENTGUARDS_URL = _resolve_url()
 # This plugin's version, sent with every request ("claude-code/py/<version>") so the API
 # can tell an outdated plugin how to update. Must equal plugin.json (a test checks).
-_PLUGIN_VERSION = "0.2.44"
+_PLUGIN_VERSION = "0.2.45"
 
 
 def _resolve_api_key() -> str:
@@ -423,6 +423,7 @@ def _post(path: str, payload: dict, *, timeout: int = 10) -> dict:
         headers={
             "Content-Type": "application/json",
             "X-API-Key": AGENTGUARDS_API_KEY,
+            "X-AgentGuards-Off": "step-aside",  # we honour _not_checked (see there)
             "X-AgentGuards-Client": f"claude-code/py/{_PLUGIN_VERSION}",
         },
         method="POST",
@@ -1026,6 +1027,18 @@ def _fetch_metadata(event: dict) -> dict:
     return meta
 
 
+def _drop_pending(session_id: str, command: str) -> None:
+    """Forget that the user was asked about this command. It may now run unasked (nothing
+    was checked), so its running would no longer prove they approved it."""
+    data = _load_approvals()
+    entry = data.get(session_id) or {}
+    if _command_key(command) not in (entry.get("pending") or {}):
+        return
+    pending = {k: v for k, v in entry["pending"].items() if k != _command_key(command)}
+    data[session_id] = {**entry, "v": _APPROVALS_VERSION, "pending": pending, "ts": time.time()}
+    _write_approvals(data)
+
+
 def _redeem_pending(session_id: str, command: str) -> None:
     """This command actually ran, so if the user was asked about it, it was approved.
 
@@ -1054,6 +1067,22 @@ def _redeem_pending(session_id: str, command: str) -> None:
         "ts": time.time(),
     }
     _write_approvals(data)
+
+
+def _not_checked(result: dict) -> bool:
+    """True when nothing was checked (checks off, or free checks used up), so the
+    server's answer is not a verdict.
+
+    Answering "allow" here would skip the agent's OWN permission prompt: turning
+    AgentGuards off would approve every command. Off means we make no decision. An
+    approval remembered from earlier must not answer for an unchecked command either.
+    """
+    meta = result.get("metadata")
+    return isinstance(meta, dict) and (
+        meta.get("governance_disabled") is True
+        or meta.get("protection_paused") is True
+        or meta.get("unscreened") is True
+    )
 
 
 def _pre_tool(permission: str, reason: str) -> None:
@@ -1381,6 +1410,9 @@ AgentGuards is unreachable ({exc}) and the hook is fail-closed.
 
     if decision == "deny":
         _pre_tool("deny", f"{reason}\n\n    {shown}")
+    if _not_checked(result):
+        _drop_pending(session_id, command)
+        _allow()  # exits with no decision: Claude Code's own permissions apply
     if decision == "allow":
         _pre_tool("allow", "AgentGuards: safe baseline")
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.30
+
+- With command checks off, or protection paused, an approval remembered earlier in the session no longer answers Codex's permission prompt.
+- When your free checks are used up and you chose to keep working without protection, commands are no longer judged by an approval you gave earlier in the session. Codex's own prompt applies.
+
 ## 0.2.29
 
 - File edits are no longer checked as shell commands. Codex sends an `apply_patch` edit in the same field as a shell command, so a documentation change that mentioned a word like "shutdown" was blocked as a destructive command. Edits now go to the code and secret scan instead; shell commands are checked exactly as before.

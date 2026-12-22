@@ -254,6 +254,7 @@ async function post(path: string, payload: Record<string, unknown>, timeoutMs = 
       headers: {
         "Content-Type": "application/json",
         "X-API-Key": AGENTGUARDS_API_KEY,
+        "X-AgentGuards-Off": "step-aside",
         "X-AgentGuards-Client": "opencode/ts",
       },
       body: JSON.stringify(payload),
@@ -487,6 +488,13 @@ const SESSION_TTL_MS = 7 * 24 * 3600 * 1000
 // later permission.ask for the same call can reuse the verdict instead of
 // re-scoring (and so require-approval can surface as a real "ask" rather than
 // either a hard block or a silent allow).
+// True when nothing was checked (checks off, or free checks used up), so it is no verdict:
+// answering OpenCode's own prompt with it would approve every command.
+function notChecked(result: any): boolean {
+  const m = result?.metadata
+  return m?.governance_disabled === true || m?.protection_paused === true || m?.unscreened === true
+}
+
 const callDecisions = new Map<string, { decision: ActionDecision; reason: string; ts: number }>()
 
 function pruneOld<K, V extends { ts: number }>(map: Map<K, V>): void {
@@ -633,6 +641,7 @@ export const AgentGuards: Plugin = async ({ client }) => {
         )
       }
 
+      if (notChecked(result)) return
       const decision: ActionDecision = result.decision ?? "allow"
       const reason =
         result.reason ??
@@ -679,7 +688,7 @@ export const AgentGuards: Plugin = async ({ client }) => {
             tool: "bash",
             parameters: { command: input.pattern },
           })
-          decision = result.decision ?? "allow"
+          if (!notChecked(result)) decision = result.decision ?? "allow"
         } catch {
           // Leave output.status untouched below -- fall through to OpenCode's
           // default permission behavior rather than guessing on a failed lookup.

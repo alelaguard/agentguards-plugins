@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.45
+
+- With command checks off, or protection paused, the hook now makes no decision, so only Claude Code's own permission settings apply. Before, the server's "allow" was passed on and every command was approved.
+- When your free checks are used up and you chose to keep working without protection, commands are no longer judged by an approval you gave earlier in the session. Only Claude Code's own permission settings apply.
+
 ## 0.2.44
 
 **Security fix: update recommended.**
