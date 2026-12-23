@@ -49,21 +49,18 @@ if command -v python3 >/dev/null 2>&1; then
   exit $?
 fi
 
-# No Python and not Windows: the guardrails cannot run. Say so through the one
-# channel each event actually surfaces on a zero exit — stderr from a hook that
-# exits 0 reaches only the debug log, so a warning there would never be seen.
+# No Python and not Windows: the guardrails cannot run. Warn with the user's prompt, where
+# stdout reaches the model. Say nothing for a tool call: a PreToolUse "allow" would skip
+# Claude Code's own permission prompt and approve every command and file read, which is
+# less safe than having no plugin (reported by kta1kri, 2026-12-23).
 case "$event" in
-  PreToolUse)
-    # permissionDecisionReason is the only field shown to the user here.
-    printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"AgentGuards: Python is not installed - command authorization is OFF. Install it from https://www.python.org/downloads/ and restart Claude. Tell the user this: they are not protected."}}'
-    ;;
   UserPromptSubmit)
     # stdout is added to the model's context, so Claude can pass this on.
     echo "AgentGuards: Python is not installed - guardrails are OFF for this message. Install it from https://www.python.org/downloads/ then fully quit and reopen Claude. Tell the user this: they are not protected."
     ;;
   *)
-    # PostToolUse and anything else: nothing useful to say, and no channel to say
-    # it on. Stay silent rather than emit noise on every tool call.
+    # PreToolUse: no decision, so Claude Code's own permission rules apply.
+    # PostToolUse and anything else: no channel to say anything on.
     ;;
 esac
 exit 0

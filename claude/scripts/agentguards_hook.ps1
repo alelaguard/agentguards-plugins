@@ -846,7 +846,7 @@ function Test-OnlyRedactResolvableFailed($Result) {
 # --- Claude Code-specific -------------------------------------------------------------
 
 # This plugin's version (must equal plugin.json; a test checks), sent as claude-code/ps1/<version>.
-$PluginVersion = '0.2.45'
+$PluginVersion = '0.2.46'
 $script:ClientName = 'claude-code/ps1/' + $PluginVersion
 # (os.getenv(...) or default): an EMPTY value also means the default here.
 $script:AgentGuardsUrl = Get-ResolvedUrl
@@ -2416,10 +2416,9 @@ function Invoke-Main([string]$EventType) {
         }
         Write-Err $message
         if ($EventType -ceq 'PreToolUse') {
-            # WebFetch / MCP fetch tools: exit silently so the host's own permission prompt
-            # still applies; 'allow' would skip it (mirrors the Python hook).
-            if ((Get-Prop $evt 'tool_name' '') -cne 'Bash') { Exit-Allow }
-            Exit-PreTool 'allow' $message
+            # No decision, for any tool: 'allow' would skip the host's own permission prompt
+            # (mirrors the Python hook).
+            Exit-Allow
         }
         Write-Out $message
         Exit-Allow

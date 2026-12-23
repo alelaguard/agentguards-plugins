@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.46
+
+**Security fix: update recommended.**
+
+- Without an API key, or without Python on macOS and Linux, the plugin answered "allow" for tool calls. Claude Code treats that as an approval, so it skipped its own permission prompt: every command ran without asking and, without Python, file reads did too. The plugin now makes no decision, so Claude Code asks as if the plugin were not installed. Thanks to [kta1kri](https://github.com/kta1kri) for reporting this.
+
 ## 0.2.45
 
 - With command checks off, or protection paused, the hook now makes no decision, so only Claude Code's own permission settings apply. Before, the server's "allow" was passed on and every command was approved.

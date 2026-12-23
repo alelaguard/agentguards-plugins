@@ -255,7 +255,7 @@ def _resolve_url() -> str:
 AGENTGUARDS_URL = _resolve_url()
 # This plugin's version, sent with every request ("claude-code/py/<version>") so the API
 # can tell an outdated plugin how to update. Must equal plugin.json (a test checks).
-_PLUGIN_VERSION = "0.2.45"
+_PLUGIN_VERSION = "0.2.46"
 
 
 def _resolve_api_key() -> str:
@@ -2661,7 +2661,7 @@ def main() -> None:
         # event uses the one channel that actually surfaces on exit 0:
         #   UserPromptSubmit — stdout is added to context, so Claude sees it and
         #                      can tell the user.
-        #   PreToolUse       — the permissionDecisionReason field.
+        #   PreToolUse       — none: see below.
         message = (
             (
                 "AgentGuards: the company install has no usable configuration — guardrails "
@@ -2678,13 +2678,11 @@ def main() -> None:
         )
         print(message, file=sys.stderr)  # debug log, for anyone tailing it
         if event_type == "PreToolUse":
-            if event.get("tool_name", "") != "Bash":
-                # WebFetch / MCP fetch tools (web scan v2 matcher): exit silently so
-                # Claude Code's own permission prompt still applies. "allow" would skip
-                # it — an install without a key must not approve fetches the host would
-                # have asked about (code review, 0.2.35 draft; hooks docs confirm).
-                _allow()
-            _pre_tool("allow", message)
+            # No decision, for any tool: "allow" would skip Claude Code's own permission
+            # prompt, so an install without a key would approve commands the host would
+            # have asked about — less safe than no plugin (reported by kta1kri,
+            # 2026-12-23). The warning reaches the user with their next prompt.
+            _allow()
         print(message)
         _allow()
 
