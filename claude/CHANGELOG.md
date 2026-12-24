@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.47
+
+- Commands that mention our own web address are no longer blocked by mistake. The address contains the name of the plugin's private folder, so a harmless command that opened our site could be refused with a message about withheld downloads. The folder itself is protected exactly as before.
+
 ## 0.2.46
 
 **Security fix: update recommended.**

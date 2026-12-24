@@ -635,7 +635,7 @@ function Read-Event {
 # --- Codex-specific ---------------------------------------------------------------------
 
 # This plugin's version (must equal plugin.json; a test checks), sent as codex/ps1/<version>.
-$PluginVersion = '0.2.30'
+$PluginVersion = '0.2.31'
 $script:ClientName = 'codex/ps1/' + $PluginVersion
 # (_setting(...) or default), as in the Python hook: unset or EMPTY means the default.
 $script:AgentGuardsUrl = Get-ResolvedUrl
@@ -1193,7 +1193,8 @@ $RedirectOpPattern = '^(\d*|&)(>>?)\|?$'
 $AssignPattern = '(?s)^([A-Za-z_][A-Za-z0-9_]*)=(.*)$'
 # $NAME, ${NAME}, and PowerShell's $env:NAME.
 $VarPattern = '\$(?:(?i:env):([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))'
-$AgDirPattern = '\.(a[A-Za-z0-9_*?\[\]!-]*)((?:[\\/][^\s''";|&)<>]*)?)'
+# Not www.agentguards.co: a name that goes on after another dot is not the folder.
+$AgDirPattern = '\.(a[A-Za-z0-9_*?\[\]!-]*)(?![A-Za-z0-9_*?\[\]!-]|\.[A-Za-z0-9])((?:[\\/][^\s''";|&)<>]*)?)'
 $TreeReadPattern = '(?:^|[\s;&|(`])(?:find|rg|ag|ack|tar|zip|7z|rsync)(?=$|[\s;&|)])|\s-[A-Za-z]*[rR][A-Za-z]*(?=$|\s)|\s--recursive\b|\s--include\b'
 $CdPattern = '(?:^|[\s;&|(`])(?:cd|pushd)(?=$|\s)'
 $GlobPattern = '[*?\[]'
@@ -2036,7 +2037,7 @@ function Test-AgDirName([string]$Name) {
 # Whether a command reaches into the quarantine (mirrors _touches_quarantine).
 function Test-TouchesQuarantine([string]$Command, [string]$Cwd) {
     # Any mention of both, so quoting can't split the path.
-    if (($Command -match '\.agentguards') -and ($Command -match 'quarantine')) { return $true }
+    if (($Command -match '\.agentguards(?!\.[A-Za-z0-9])') -and ($Command -match 'quarantine')) { return $true }
     $homeDir = [System.IO.Path]::GetDirectoryName($script:QuarantineDir)
     $c = Resolve-CommandPath $Cwd '.'
     $inside = $null -ne $c -and ($c -ceq $homeDir -or $c.StartsWith($homeDir + [System.IO.Path]::DirectorySeparatorChar))

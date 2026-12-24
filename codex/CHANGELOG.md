@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.31
+
+- Commands that mention our own web address are no longer blocked by mistake. The address contains the name of the plugin's private folder, so a harmless command that opened our site could be refused with a message about withheld downloads. The folder itself is protected exactly as before.
+
 ## 0.2.30
 
 - With command checks off, or protection paused, an approval remembered earlier in the session no longer answers Codex's permission prompt.

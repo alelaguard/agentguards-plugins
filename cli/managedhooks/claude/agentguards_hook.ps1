@@ -846,7 +846,7 @@ function Test-OnlyRedactResolvableFailed($Result) {
 # --- Claude Code-specific -------------------------------------------------------------
 
 # This plugin's version (must equal plugin.json; a test checks), sent as claude-code/ps1/<version>.
-$PluginVersion = '0.2.46'
+$PluginVersion = '0.2.47'
 $script:ClientName = 'claude-code/ps1/' + $PluginVersion
 # (os.getenv(...) or default): an EMPTY value also means the default here.
 $script:AgentGuardsUrl = Get-ResolvedUrl
@@ -1325,7 +1325,8 @@ $PersonalDataChecks = @('presidio', 'pii_detection')
 $RedirectOpPattern = '^(\d*|&)(>>?)\|?$'
 $AssignPattern = '(?s)^([A-Za-z_][A-Za-z0-9_]*)=(.*)$'
 $VarPattern = '\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))'
-$AgDirPattern = '\.(a[A-Za-z0-9_*?\[\]!-]*)((?:[\\/][^\s''";|&)<>]*)?)'
+# Not www.agentguards.co: a name that goes on after another dot is not the folder.
+$AgDirPattern = '\.(a[A-Za-z0-9_*?\[\]!-]*)(?![A-Za-z0-9_*?\[\]!-]|\.[A-Za-z0-9])((?:[\\/][^\s''";|&)<>]*)?)'
 $TreeReadPattern = '(?:^|[\s;&|(`])(?:find|rg|ag|ack|tar|zip|7z|rsync)(?=$|[\s;&|)])|\s-[A-Za-z]*[rR][A-Za-z]*(?=$|\s)|\s--recursive\b|\s--include\b'
 $CdPattern = '(?:^|[\s;&|(`])(?:cd|pushd)(?=$|\s)'
 $GlobPattern = '[*?\[]'

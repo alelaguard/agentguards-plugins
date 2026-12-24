@@ -196,7 +196,7 @@ def _resolve_url() -> str:
 AGENTGUARDS_URL = _resolve_url()
 # This plugin's version, sent with every request ("codex/py/<version>") so the API
 # can tell an outdated plugin how to update. Must equal plugin.json (a test checks).
-_PLUGIN_VERSION = "0.2.30"
+_PLUGIN_VERSION = "0.2.31"
 
 # Per-session approval cache. A command reaching PostToolUse actually ran (= it
 # was approved), so we remember its binaries keyed by session_id and skip
@@ -1960,8 +1960,11 @@ def _scan_downloads(event: dict, command: str) -> None:
 
 
 # A reference to the ~/.agentguards folder (or a glob that matches it): the name, and
-# what follows it up to the end of the word.
-_AG_DIR_RE = re.compile(r"\.(a[A-Za-z0-9_*?\[\]!-]*)((?:[\\/][^\s'\";|&)<>]*)?)")
+# what follows it up to the end of the word. A name that goes on after another dot is not
+# the folder: www.agentguards.co is our web site. A bare trailing dot still counts, since
+# Windows drops it.
+_AG_DIR_RE = re.compile(r"\.(a[A-Za-z0-9_*?\[\]!-]*)(?![A-Za-z0-9_*?\[\]!-]|\.[A-Za-z0-9])"
+                        r"((?:[\\/][^\s'\";|&)<>]*)?)")
 # Commands that read a whole tree: given ~/.agentguards they reach the quarantine.
 _TREE_READ_RE = re.compile(r"(?:^|[\s;&|(`])(?:find|rg|ag|ack|tar|zip|7z|rsync)(?=$|[\s;&|)])"
                            r"|\s-[A-Za-z]*[rR][A-Za-z]*(?=$|\s)|\s--recursive\b|\s--include\b", re.I)
@@ -2016,7 +2019,7 @@ def _touches_quarantine(command: str, cwd: str) -> bool:
     glob / tree read / mention of it from inside ~/.agentguards."""
     home_dir = os.path.dirname(_QUARANTINE_DIR)
     cwd = os.path.normpath(cwd)
-    if re.search(r"\.agentguards", command, re.I) and re.search(r"quarantine", command, re.I):
+    if re.search(r"\.agentguards(?!\.[A-Za-z0-9])", command, re.I) and re.search(r"quarantine", command, re.I):
         return True
     if cwd == home_dir or cwd.startswith(home_dir + os.sep):
         if re.search(r"quarantine", command, re.I) or _GLOB_RE.search(command) or _TREE_READ_RE.search(command):

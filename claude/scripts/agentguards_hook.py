@@ -255,7 +255,7 @@ def _resolve_url() -> str:
 AGENTGUARDS_URL = _resolve_url()
 # This plugin's version, sent with every request ("claude-code/py/<version>") so the API
 # can tell an outdated plugin how to update. Must equal plugin.json (a test checks).
-_PLUGIN_VERSION = "0.2.46"
+_PLUGIN_VERSION = "0.2.47"
 
 
 def _resolve_api_key() -> str:
@@ -2400,8 +2400,11 @@ def handle_post_tool_failure(event: dict) -> None:
 
 
 # A reference to the ~/.agentguards folder (or a glob that matches it): the name, and
-# what follows it up to the end of the word.
-_AG_DIR_RE = re.compile(r"\.(a[A-Za-z0-9_*?\[\]!-]*)((?:[\\/][^\s'\";|&)<>]*)?)")
+# what follows it up to the end of the word. A name that goes on after another dot is not
+# the folder: www.agentguards.co is our web site. A bare trailing dot still counts, since
+# Windows drops it.
+_AG_DIR_RE = re.compile(r"\.(a[A-Za-z0-9_*?\[\]!-]*)(?![A-Za-z0-9_*?\[\]!-]|\.[A-Za-z0-9])"
+                        r"((?:[\\/][^\s'\";|&)<>]*)?)")
 # Commands that read a whole tree: given ~/.agentguards they reach the quarantine.
 _TREE_READ_RE = re.compile(r"(?:^|[\s;&|(`])(?:find|rg|ag|ack|tar|zip|7z|rsync)(?=$|[\s;&|)])"
                            r"|\s-[A-Za-z]*[rR][A-Za-z]*(?=$|\s)|\s--recursive\b|\s--include\b", re.I)
