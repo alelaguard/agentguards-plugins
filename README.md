@@ -4,7 +4,7 @@
 Works with Claude Code, OpenAI Codex, Gemini CLI, GitHub Copilot CLI and OpenCode.
 
 [![Agents: Claude Code · Codex · Gemini CLI · Copilot CLI · OpenCode](https://img.shields.io/badge/agents-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Gemini%20CLI%20%C2%B7%20Copilot%20CLI%20%C2%B7%20OpenCode-0f766e)](#install--one-line-per-agent)
-[![License: FSL-1.1-MIT (hosted) · MIT (self-hosted)](https://img.shields.io/badge/license-FSL--1.1--MIT%20%C2%B7%20MIT-informational)](./LICENSING.md)
+[![License: FSL-1.1-MIT (plugins) · MIT (everything else)](https://img.shields.io/badge/license-FSL--1.1--MIT%20%C2%B7%20MIT-informational)](./LICENSING.md)
 
 Your agent reads web pages, PDFs, images and tool output you never see. Any of them can carry
 instructions written for the agent, not for you. AgentGuards hooks into the agent itself and checks
@@ -134,18 +134,6 @@ without you reinstalling anything.
 Versions are the current release in this repo; our release checks fail if they drift from the plugin
 manifests. To see what you have installed, use your agent's own listing (`/plugin` in Claude Code).
 
-### Self-hosted (AWS Marketplace appliance)
-
-Running the AgentGuards appliance in your own AWS account? Use these instead — hooks only, no bundled
-MCP server, and no default URL, so they can never talk to the hosted service by accident.
-
-| Plugin | Agent | Deployment | Version |
-|---|---|---|---|
-| [`agentguards-claude-selfhosted`](./claude-selfhosted) | Claude Code | self-hosted | `0.1.11` |
-| [`agentguards-codex-selfhosted`](./codex-selfhosted) | OpenAI Codex | self-hosted | `0.1.7` |
-| [`agentguards-gemini-selfhosted`](./gemini-selfhosted) | Gemini CLI | self-hosted | `0.1.5` |
-| [`agentguards-copilot-selfhosted`](./copilot-selfhosted) | GitHub Copilot CLI | self-hosted | `0.1.4` |
-
 ## About this repository
 
 This repository holds the released plugins and is what every install method reads from. It is
@@ -158,6 +146,6 @@ tests or development history. Issues and security reports are welcome
 The hosted plugins (`claude/`, `claude-directory/`, `codex/`, `gemini/`, `copilot/`, `opencode/`) are source-available
 under the [Functional Source License 1.1, MIT Future License](https://fsl.software): free to read,
 use and modify for anything except a competing product, and each version becomes MIT two years
-after release. The self-hosted plugins and everything else here are MIT. Earlier releases stay MIT.
+after release. Everything else here is MIT. Earlier releases stay MIT.
 See [`LICENSING.md`](./LICENSING.md) for the details and [`TRADEMARKS.md`](./TRADEMARKS.md) for the
 name and logo.

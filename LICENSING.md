@@ -6,7 +6,6 @@ the one that applies to that folder.
 | Folder | Licence |
 |---|---|
 | `claude/`, `claude-directory/`, `codex/`, `gemini/`, `copilot/`, `opencode/` (hosted plugins) | [Functional Source License 1.1, MIT Future License](https://fsl.software) (`FSL-1.1-MIT`), see each folder's `LICENSE` |
-| `claude-selfhosted/`, `codex-selfhosted/`, `gemini-selfhosted/`, `copilot-selfhosted/` (self-hosted appliance plugins) | MIT, see each folder's `LICENSE` or the root [`LICENSE`](./LICENSE) |
 | Everything else (`cli/`, `deploy/`, `tests/`, CI) | MIT, see the root [`LICENSE`](./LICENSE) |
 
 ## What FSL means for you
@@ -33,7 +32,7 @@ the MIT licence it was published with:
 
 ## Self-hosted appliance customers
 
-The self-hosted plugins remain MIT and outside the appliance EULA (EULA §1.2). Nothing here
-changes your rights.
+The self-hosted plugins are not published here at the moment. Every version released so far
+stays MIT and outside the appliance EULA (EULA §1.2). Nothing here changes your rights.
 
 The names and logos are covered separately; see [`TRADEMARKS.md`](./TRADEMARKS.md).
