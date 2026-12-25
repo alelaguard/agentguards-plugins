@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeSubmitPrompt": [
+      { "command": "./scripts/run-hook beforeSubmitPrompt", "timeout": 30, "failClosed": true }
+    ],
+    "beforeShellExecution": [
+      { "command": "./scripts/run-hook beforeShellExecution", "timeout": 90, "failClosed": true }
+    ],
+    "preToolUse": [
+      {
+        "command": "./scripts/run-hook preToolUse",
+        "matcher": "^(Read|Grep|Fetch|WebFetch|WebSearch|MCP:.*([Ff]etch|[Bb]rowse|[Ss]crape|[Cc]rawl|[Nn]avigate|page_text|read_page|[Ee]xtract|[Ww]eb_|[Uu]rl|URL|[Hh]ttp|HTTP).*)$",
+        "timeout": 90,
+        "failClosed": true
+      }
+    ],
+    "postToolUse": [
+      {
+        "command": "./scripts/run-hook postToolUse",
+        "matcher": "^(Shell|Write|Fetch|WebFetch|WebSearch|MCP:.*([Ff]etch|[Bb]rowse|[Ss]crape|[Cc]rawl|[Nn]avigate|page_text|read_page|[Ee]xtract|[Ww]eb_|[Uu]rl|URL|[Hh]ttp|HTTP).*)$",
+        "timeout": 120
+      }
+    ],
+    "postToolUseFailure": [
+      { "command": "./scripts/run-hook postToolUseFailure", "matcher": "^Shell$", "timeout": 120 }
+    ]
+  }
+}

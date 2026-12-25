@@ -1,0 +1,17 @@
+{
+  "name": "agentguards",
+  "owner": {
+    "name": "AgentGuards",
+    "email": "support@agentguards.co"
+  },
+  "metadata": {
+    "description": "AgentGuards: LLM security guardrails for AI coding agents."
+  },
+  "plugins": [
+    {
+      "name": "agentguards",
+      "source": "cursor",
+      "description": "LLM security guardrails for Cursor (now Grok Build): prompt and shell-command checks, URL checks before a command or MCP tool fetches, image and PDF scanning, and prompt-injection flags on the pages they fetch."
+    }
+  ]
+}

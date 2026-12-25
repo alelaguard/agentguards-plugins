@@ -1,0 +1,22 @@
+{
+  "name": "agentguards",
+  "version": "0.1.0",
+  "description": "LLM security guardrails for the agent: checks every prompt and shell command before it runs, checks URLs before a command or MCP tool fetches them, scans images and PDFs before they are read, and flags prompt injection in pages those tools fetch.",
+  "author": {
+    "name": "AgentGuards",
+    "email": "support@agentguards.co"
+  },
+  "homepage": "https://agentguards.co",
+  "repository": "https://github.com/alelaguard/agentguards-plugins",
+  "license": "FSL-1.1-MIT",
+  "keywords": [
+    "security",
+    "guardrails",
+    "llm-security",
+    "prompt-injection",
+    "jailbreak"
+  ],
+  "logo": "assets/logo.svg",
+  "hooks": "./hooks/hooks.json",
+  "skills": "./skills/"
+}

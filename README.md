@@ -128,6 +128,7 @@ without you reinstalling anything.
 | [`agentguards-codex`](./codex) | OpenAI Codex | hosted | `0.2.31` | Enforcing hooks (input, shell, web-content with pre-fetch URL check, image/PDF scan before view_image or a shell command reads them, code scan). No MCP server. |
 | [`agentguards-gemini`](./gemini) | Gemini CLI | hosted | `0.1.11` | MCP server + enforcing hooks (input, tool-call, web-content with pre-fetch URL check) and security instructions. |
 | [`agentguards-copilot`](./copilot) | GitHub Copilot CLI | hosted | `0.1.11` | MCP server + enforcing hooks (input, shell, web-content with pre-fetch URL check) and security instructions. |
+| [`agentguards`](./cursor) | Cursor (now Grok Build) | hosted | `0.1.0` | Enforcing hooks (input, shell, pre-fetch URL check, image/PDF scan before Read or a shell command reads them). Pages fetched by an MCP tool or `curl` are scanned: a flagged MCP result is replaced; for shell output the agent is warned. The desktop app does not report its built-in web fetch and search to plugins, so those are not checked. macOS and Linux. No MCP server. |
 | [`@agentguardsco/opencode-plugin`](./opencode) | OpenCode | hosted | `0.1.12` | Enforcing plugin (prompt, `bash`, web-content with pre-fetch URL check), + MCP server and security instructions. |
 | [`agentguards.agentguards`](./vscode) | VS Code (Marketplace), Open VSX | hosted | `0.1.1` | Not an agent plugin: checks your editor's extensions for malware and vulnerable bundled code, and connects Claude Code and Codex. Install it from the VS Code Marketplace or Open VSX. |
 
@@ -143,7 +144,7 @@ tests or development history. Issues and security reports are welcome
 
 ## License
 
-The hosted plugins (`claude/`, `claude-directory/`, `codex/`, `gemini/`, `copilot/`, `opencode/`) are source-available
+The hosted plugins (`claude/`, `claude-directory/`, `codex/`, `cursor/`, `gemini/`, `copilot/`, `opencode/`) are source-available
 under the [Functional Source License 1.1, MIT Future License](https://fsl.software): free to read,
 use and modify for anything except a competing product, and each version becomes MIT two years
 after release. Everything else here is MIT. Earlier releases stay MIT.

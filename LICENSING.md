@@ -5,7 +5,7 @@ the one that applies to that folder.
 
 | Folder | Licence |
 |---|---|
-| `claude/`, `claude-directory/`, `codex/`, `gemini/`, `copilot/`, `opencode/` (hosted plugins) | [Functional Source License 1.1, MIT Future License](https://fsl.software) (`FSL-1.1-MIT`), see each folder's `LICENSE` |
+| `claude/`, `claude-directory/`, `codex/`, `cursor/`, `gemini/`, `copilot/`, `opencode/` (hosted plugins) | [Functional Source License 1.1, MIT Future License](https://fsl.software) (`FSL-1.1-MIT`), see each folder's `LICENSE` |
 | Everything else (`cli/`, `deploy/`, `tests/`, CI) | MIT, see the root [`LICENSE`](./LICENSE) |
 
 ## What FSL means for you
