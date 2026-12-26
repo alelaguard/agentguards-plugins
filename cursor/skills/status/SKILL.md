@@ -19,8 +19,9 @@ Run the checks yourself. Never print the API key.
    ```bash
    url="${AGENTGUARDS_URL:-https://prod.agentguards.co}"
    curl -s -o /dev/null -w '%{http_code}\n' "$url/health"
-   curl -s -o /dev/null -w '%{http_code}\n' "$url/v1/guardrails/evaluate-input" \
-     -H "X-API-Key: ${AGENTGUARDS_API_KEY:-$(python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/.agentguards/credentials.json')))['api_key'])" 2>/dev/null)}" \
+   key="${AGENTGUARDS_API_KEY:-$(python3 -I -c "import json,os;print(json.load(open(os.path.expanduser('~/.agentguards/credentials.json')))['api_key'])" 2>/dev/null)}"
+   printf 'X-API-Key: %s\n' "$key" | curl -s -o /dev/null -w '%{http_code}\n' \
+     "$url/v1/guardrails/evaluate-input" -H @- \
      -H 'Content-Type: application/json' -d '{"text":"status check"}'
    ```
    `200` twice means it works. `401` on the second means the key is wrong or was revoked. A

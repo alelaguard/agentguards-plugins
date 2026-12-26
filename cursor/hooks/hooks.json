@@ -23,7 +23,11 @@
       }
     ],
     "postToolUseFailure": [
-      { "command": "./scripts/run-hook postToolUseFailure", "matcher": "^Shell$", "timeout": 120 }
+      {
+        "command": "./scripts/run-hook postToolUseFailure",
+        "matcher": "^(Shell|Fetch|WebFetch|WebSearch|MCP:.*([Ff]etch|[Bb]rowse|[Ss]crape|[Cc]rawl|[Nn]avigate|page_text|read_page|[Ee]xtract|[Ww]eb_|[Uu]rl|URL|[Hh]ttp|HTTP).*)$",
+        "timeout": 120
+      }
     ]
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "agentguards",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "LLM security guardrails for the agent: checks every prompt and shell command before it runs, checks URLs before a command or MCP tool fetches them, scans images and PDFs before they are read, and flags prompt injection in pages those tools fetch.",
   "author": {
     "name": "AgentGuards",

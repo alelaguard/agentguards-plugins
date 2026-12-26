@@ -31,9 +31,10 @@ at most its `ag_` prefix.
 4. **Confirm the key is accepted**, not just present (same shell, so `$url` is set) (macOS/Linux):
    ```bash
    key="${AGENTGUARDS_API_KEY:-$(cat ~/.codex/agentguards_token 2>/dev/null)}"
-   key="${key:-$(python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/.agentguards/credentials.json')))['api_key'])" 2>/dev/null)}"
-   curl -s -o /dev/null -w '%{http_code}\n' "$url/v1/guardrails/evaluate-input" \
-     -H "X-API-Key: $key" -H 'Content-Type: application/json' -d '{"text":"status check"}'
+   key="${key:-$(python3 -I -c "import json,os;print(json.load(open(os.path.expanduser('~/.agentguards/credentials.json')))['api_key'])" 2>/dev/null)}"
+   printf 'X-API-Key: %s\n' "$key" | curl -s -o /dev/null -w '%{http_code}\n' \
+     "$url/v1/guardrails/evaluate-input" -H @- \
+     -H 'Content-Type: application/json' -d '{"text":"status check"}'
    ```
    `200` means it is accepted. `401` means the key is wrong or was revoked at
    https://agentguards.co/dashboard/keys. On Windows, do the same with

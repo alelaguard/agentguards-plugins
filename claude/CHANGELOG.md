@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.48
+
+**Security fix: update recommended.**
+
+- The status check could run a file named `json.py` from the project you have open. It no longer looks in the project folder.
+- An image or PDF is now scanned when the command first moves to its folder, as in `cd docs && pdftotext spec.pdf -`. Before, it was not found, so it was opened without a scan. Names built from a variable the command sets are found too.
+- The status check no longer puts the API key on a command line, where other accounts on the same computer could see it for a moment.
+
 ## 0.2.47
 
 - Commands that mention our own web address are no longer blocked by mistake. The address contains the name of the plugin's private folder, so a harmless command that opened our site could be refused with a message about withheld downloads. The folder itself is protected exactly as before.

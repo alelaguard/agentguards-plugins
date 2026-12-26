@@ -255,7 +255,7 @@ def _resolve_url() -> str:
 AGENTGUARDS_URL = _resolve_url()
 # This plugin's version, sent with every request ("claude-code/py/<version>") so the API
 # can tell an outdated plugin how to update. Must equal plugin.json (a test checks).
-_PLUGIN_VERSION = "0.2.47"
+_PLUGIN_VERSION = "0.2.48"
 
 
 def _resolve_api_key() -> str:
@@ -1220,6 +1220,13 @@ AgentGuards is unreachable ({exc}) and the hook is fail-closed.
 _MEDIA_TOKEN_SPLIT = re.compile(r"[\s|;&<>()`]+")
 _QUOTED_MEDIA = re.compile(r"""(["'])([^"']*?\.(?:png|jpe?g|gif|webp|pdf))\1""", re.I)
 _SHELL_MEDIA_MAX = 3
+# A folder change, or NAME=value. The folder: an optional quoted part, then a bare one, as in
+# `cd "$HOME"/docs`; both empty for a bare `cd`.
+_CD_OR_ASSIGN_RE = re.compile(
+    r"""(?<![^\s;&|(`"'{])(?:([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|[^\s;&|()<>`"']*)"""
+    r"""|(?:cd|chdir|pushd|set-location|push-location|sl)(?=$|[\s;&|)"'`])[ \t]*(?:(?:-[a-z]+|--|/d)[ \t]+)*"""
+    r"""("[^"]*"|'[^']*')?((?:\\ |[^\s;&|()<>`"'])*))""", re.I)
+_MAX_FOLDERS = 32
 
 
 def _media_type(path: str) -> str | None:
@@ -1237,6 +1244,7 @@ _NON_READING = {
     "stat", "file", "wc", "open", "xdg-open",
     "dir", "copy", "move", "del", "ren", "copy-item", "move-item", "remove-item",
     "rename-item", "get-childitem", "get-item", "new-item",
+    "cd", "chdir", "pushd", "popd", "set-location", "push-location", "pop-location",
 }
 _GIT_NON_READING = {"add", "mv", "rm", "status", "commit", "restore", "checkout", "stash", "ls-files"}
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -1260,13 +1268,33 @@ def _only_non_reading(command: str) -> bool:
     return True
 
 
+def _command_folders(command: str, cwd: str) -> tuple[list[str], dict]:
+    """(folders, variables): every folder the command may be in when it opens a file, and
+    the variables it sets. Text only, so a `cd` inside `bash -c "…"` or `$(…)` counts too,
+    and one more folder is the worst a wrong guess can do."""
+    folders, env = [cwd], {"PWD": cwd}
+    for m in _CD_OR_ASSIGN_RE.finditer(command):
+        name, value, quoted, bare = m.groups()
+        if name:
+            env[name] = _expand(value.strip("\"'"), env)
+            continue
+        target = _expand((quoted or "")[1:-1] + bare.replace("\\ ", " ") or "~", env)
+        if target is None:
+            continue
+        for folder in [_resolve_path(f, target) for f in folders]:
+            if folder not in folders and len(folders) < _MAX_FOLDERS and os.path.isdir(folder):
+                folders.append(folder)
+    return folders, env
+
+
 def _command_media_files(command: str, cwd: str) -> list[tuple[str, str]]:
     """Existing local images/PDFs a shell command names: `pdftotext report.pdf -`.
 
     Deliberately simple and identical in the PowerShell port: quoted strings, then bare
     words, that end in a media extension; `--opt=file.pdf` counts the part after "=".
-    Each is resolved against the command's directory (or ~) and kept only if it is an
-    existing file. At most _SHELL_MEDIA_MAX, in order of appearance.
+    A name is looked for in every folder the command may be in (_command_folders) and
+    each existing file counts: a clean file must not hide one with the same name. At most
+    _SHELL_MEDIA_MAX names, in order of appearance.
     """
     text = command or ""
     if _only_non_reading(text):
@@ -1277,17 +1305,16 @@ def _command_media_files(command: str, cwd: str) -> list[tuple[str, str]]:
         token = token.split("=")[-1]
         if token and _media_type(token):
             candidates.append(token)
+    folders, env = _command_folders(text, cwd)
     found: list[tuple[str, str]] = []
-    seen: set[str] = set()
+    names = 0
     for c in candidates:
-        if c.startswith("~"):
-            c = os.path.expanduser("~") + c[1:]
-        path = os.path.normpath(os.path.join(cwd, c))
-        if path in seen or not os.path.isfile(path):
-            continue
-        seen.add(path)
-        found.append((path, _media_type(path)))
-        if len(found) >= _SHELL_MEDIA_MAX:
+        c = _expand(c, env) or c
+        paths = dict.fromkeys(_resolve_path(folder, c) for folder in folders)
+        new = [file for file in ((p, _media_type(p)) for p in paths if os.path.isfile(p)) if file not in found]
+        found += new
+        names += bool(new)
+        if names >= _SHELL_MEDIA_MAX:
             break
     return found
 

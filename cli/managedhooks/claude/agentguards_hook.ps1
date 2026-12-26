@@ -846,7 +846,7 @@ function Test-OnlyRedactResolvableFailed($Result) {
 # --- Claude Code-specific -------------------------------------------------------------
 
 # This plugin's version (must equal plugin.json; a test checks), sent as claude-code/ps1/<version>.
-$PluginVersion = '0.2.47'
+$PluginVersion = '0.2.48'
 $script:ClientName = 'claude-code/ps1/' + $PluginVersion
 # (os.getenv(...) or default): an EMPTY value also means the default here.
 $script:AgentGuardsUrl = Get-ResolvedUrl
@@ -1100,7 +1100,7 @@ function Get-MediaType([string]$Path) {
 }
 
 # Mirrors _command_media_files: quoted strings, then bare words, ending in a media
-# extension; "--opt=file.pdf" counts the part after "="; existing files only, max 3.
+# extension; "--opt=file.pdf" counts the part after "="; existing files only, max 3 names.
 $QuotedMedia = [regex]::new('(["''])([^"'']*?\.(?:png|jpe?g|gif|webp|pdf))\1', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
 $ShellMediaMax = 3
 # Mirrors _NON_READING / _only_non_reading in the Python hook.
@@ -1108,7 +1108,8 @@ $NonReading = New-Object 'System.Collections.Generic.HashSet[string]' ([System.S
 foreach ($n in @('ls', 'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'touch', 'chmod', 'chown', 'ln', 'du',
                  'stat', 'file', 'wc', 'open', 'xdg-open',
                  'dir', 'copy', 'move', 'del', 'ren', 'copy-item', 'move-item', 'remove-item',
-                 'rename-item', 'get-childitem', 'get-item', 'new-item')) { [void]$NonReading.Add($n) }
+                 'rename-item', 'get-childitem', 'get-item', 'new-item',
+                 'cd', 'chdir', 'pushd', 'popd', 'set-location', 'push-location', 'pop-location')) { [void]$NonReading.Add($n) }
 $GitNonReading = @('add', 'mv', 'rm', 'status', 'commit', 'restore', 'checkout', 'stash', 'ls-files')
 function Test-OnlyNonReading([string]$Command) {
     $text = $Command
@@ -1127,6 +1128,37 @@ function Test-OnlyNonReading([string]$Command) {
     return $true
 }
 
+# Mirrors _CD_OR_ASSIGN_RE / _command_folders: every folder the command may be in when it
+# opens a file, and the variables it sets.
+$CdOrAssign = [regex]::new('(?<![^\s;&|(`"''{])(?:([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|''[^'']*''|[^\s;&|()<>`"'']*)' +
+    '|(?:cd|chdir|pushd|set-location|push-location|sl)(?=$|[\s;&|)"''`])[ \t]*(?:(?:-[a-z]+|--|/d)[ \t]+)*' +
+    '("[^"]*"|''[^'']*'')?((?:\\ |[^\s;&|()<>`"''])*))',
+    ([System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant))
+$MaxFolders = 32
+function Get-CommandFolders([string]$Command, [string]$Cwd) {
+    $folders = New-Object System.Collections.Generic.List[string]
+    $folders.Add($Cwd)
+    $envMap = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)
+    $envMap['PWD'] = $Cwd
+    foreach ($m in $CdOrAssign.Matches($Command)) {
+        if ($m.Groups[1].Success) {
+            $envMap[$m.Groups[1].Value] = Expand-CommandWord $m.Groups[2].Value.Trim([char[]]@('"', "'")) $envMap
+            continue
+        }
+        $target = $m.Groups[4].Value.Replace('\ ', ' ')
+        if ($m.Groups[3].Success) { $target = $m.Groups[3].Value.Substring(1, $m.Groups[3].Length - 2) + $target }
+        if ($target.Length -eq 0) { $target = '~' }
+        $target = Expand-CommandWord $target $envMap
+        if ($null -eq $target) { continue }
+        foreach ($from in $folders.ToArray()) {
+            $folder = Resolve-CommandPath $from $target
+            if ($null -eq $folder -or $folders.Contains($folder) -or $folders.Count -ge $MaxFolders) { continue }
+            if (Test-Path -LiteralPath $folder -PathType Container) { $folders.Add($folder) }
+        }
+    }
+    return @{ Folders = $folders; Env = $envMap }
+}
+
 function Get-CommandMediaFiles([string]$Command, [string]$Cwd) {
     $text = $Command
     if ($null -eq $text) { $text = '' }
@@ -1138,17 +1170,23 @@ function Get-CommandMediaFiles([string]$Command, [string]$Cwd) {
         $t = $token.Split('=')[-1]
         if ($t.Length -gt 0 -and $null -ne (Get-MediaType $t)) { $candidates.Add($t) }
     }
+    $where = Get-CommandFolders $text $Cwd
     $found = New-Object System.Collections.Generic.List[object]
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    $names = 0
     foreach ($c in $candidates) {
-        if ($c.StartsWith('~')) { $c = (Get-HomeDir) + $c.Substring(1) }
-        # Windows PowerShell 5.1 THROWS on '?', '*', '<', '|' ... in Combine/GetFullPath;
-        # such a name can't be a file there anyway (Python just finds no file): skip it.
-        try { $path = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($Cwd, $c)) } catch { continue }
-        if ($seen.Contains($path) -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-        [void]$seen.Add($path)
-        $found.Add(@($path, (Get-MediaType $path)))
-        if ($found.Count -ge $ShellMediaMax) { break }
+        $expanded = Expand-CommandWord $c $where.Env
+        if ($expanded) { $c = $expanded }
+        $new = $false
+        foreach ($folder in $where.Folders) {
+            $path = Resolve-CommandPath $folder $c
+            if ($null -eq $path -or $seen.Contains($path) -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+            [void]$seen.Add($path)
+            $found.Add(@($path, (Get-MediaType $path)))
+            $new = $true
+        }
+        if ($new) { $names++ }
+        if ($names -ge $ShellMediaMax) { break }
     }
     return , $found
 }

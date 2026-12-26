@@ -51,7 +51,7 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
         pass
 
 # Must equal .cursor-plugin/plugin.json (a test checks).
-_PLUGIN_VERSION = "0.1.0"
+_PLUGIN_VERSION = "0.1.1"
 _DEFAULT_URL = "https://prod.agentguards.co"
 _EVENT = ""  # the hook event being answered; set by main()
 
@@ -810,6 +810,13 @@ AgentGuards is unreachable ({exc}) and the hook is fail-closed.
 _MEDIA_TOKEN_SPLIT = re.compile(r"[\s|;&<>()`]+")
 _QUOTED_MEDIA = re.compile(r"""(["'])([^"']*?\.(?:png|jpe?g|gif|webp|pdf))\1""", re.I)
 _SHELL_MEDIA_MAX = 3
+# A folder change, or NAME=value. The folder: an optional quoted part, then a bare one, as in
+# `cd "$HOME"/docs`; both empty for a bare `cd`.
+_CD_OR_ASSIGN_RE = re.compile(
+    r"""(?<![^\s;&|(`"'{])(?:([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|[^\s;&|()<>`"']*)"""
+    r"""|(?:cd|chdir|pushd|set-location|push-location|sl)(?=$|[\s;&|)"'`])[ \t]*(?:(?:-[a-z]+|--|/d)[ \t]+)*"""
+    r"""("[^"]*"|'[^']*')?((?:\\ |[^\s;&|()<>`"'])*))""", re.I)
+_MAX_FOLDERS = 32
 
 
 def _media_type(path: str) -> str | None:
@@ -827,6 +834,7 @@ _NON_READING = {
     "stat", "file", "wc", "open", "xdg-open",
     "dir", "copy", "move", "del", "ren", "copy-item", "move-item", "remove-item",
     "rename-item", "get-childitem", "get-item", "new-item",
+    "cd", "chdir", "pushd", "popd", "set-location", "push-location", "pop-location",
 }
 _GIT_NON_READING = {"add", "mv", "rm", "status", "commit", "restore", "checkout", "stash", "ls-files"}
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -850,13 +858,33 @@ def _only_non_reading(command: str) -> bool:
     return True
 
 
+def _command_folders(command: str, cwd: str) -> tuple[list[str], dict]:
+    """(folders, variables): every folder the command may be in when it opens a file, and
+    the variables it sets. Text only, so a `cd` inside `bash -c "…"` or `$(…)` counts too,
+    and one more folder is the worst a wrong guess can do."""
+    folders, env = [cwd], {"PWD": cwd}
+    for m in _CD_OR_ASSIGN_RE.finditer(command):
+        name, value, quoted, bare = m.groups()
+        if name:
+            env[name] = _expand(value.strip("\"'"), env)
+            continue
+        target = _expand((quoted or "")[1:-1] + bare.replace("\\ ", " ") or "~", env)
+        if target is None:
+            continue
+        for folder in [_resolve_path(f, target) for f in folders]:
+            if folder not in folders and len(folders) < _MAX_FOLDERS and os.path.isdir(folder):
+                folders.append(folder)
+    return folders, env
+
+
 def _command_media_files(command: str, cwd: str) -> list[tuple[str, str]]:
     """Existing local images/PDFs a shell command names: `pdftotext report.pdf -`.
 
     Deliberately simple and identical in the PowerShell port: quoted strings, then bare
     words, that end in a media extension; `--opt=file.pdf` counts the part after "=".
-    Each is resolved against the command's directory (or ~) and kept only if it is an
-    existing file. At most _SHELL_MEDIA_MAX, in order of appearance.
+    A name is looked for in every folder the command may be in (_command_folders) and
+    each existing file counts: a clean file must not hide one with the same name. At most
+    _SHELL_MEDIA_MAX names, in order of appearance.
     """
     text = command or ""
     if _only_non_reading(text):
@@ -867,17 +895,16 @@ def _command_media_files(command: str, cwd: str) -> list[tuple[str, str]]:
         token = token.split("=")[-1]
         if token and _media_type(token):
             candidates.append(token)
+    folders, env = _command_folders(text, cwd)
     found: list[tuple[str, str]] = []
-    seen: set[str] = set()
+    names = 0
     for c in candidates:
-        if c.startswith("~"):
-            c = os.path.expanduser("~") + c[1:]
-        path = os.path.normpath(os.path.join(cwd, c))
-        if path in seen or not os.path.isfile(path):
-            continue
-        seen.add(path)
-        found.append((path, _media_type(path)))
-        if len(found) >= _SHELL_MEDIA_MAX:
+        c = _expand(c, env) or c
+        paths = dict.fromkeys(_resolve_path(folder, c) for folder in folders)
+        new = [file for file in ((p, _media_type(p)) for p in paths if os.path.isfile(p)) if file not in found]
+        found += new
+        names += bool(new)
+        if names >= _SHELL_MEDIA_MAX:
             break
     return found
 
@@ -2048,7 +2075,6 @@ def handle_pre_tool_use(event: dict) -> None:
     _allow()
 
 
-_BASE64_RE = re.compile(r"[A-Za-z0-9+/=_-]{200,}")
 _WRAPPER_KEYS = ("output", "content", "text", "result", "resource")
 _BLOCK_TYPES = ("text", "image", "audio", "resource")
 
@@ -2056,7 +2082,7 @@ _BLOCK_TYPES = ("text", "image", "audio", "resource")
 def _texts(value) -> list[str]:
     """Every piece of text in a tool result; an object is a tuple of (name, value) pairs.
     Cursor documents no shape for its web tools, and the JSON may be the page itself, so
-    only what is known not to be page text is left out. Unknown names are kept too."""
+    only what cannot be text is left out. Unknown names are kept too."""
     if isinstance(value, str):
         return [value]
     if isinstance(value, list):
@@ -2067,14 +2093,15 @@ def _texts(value) -> list[str]:
     for name, item in value:
         if name in _WRAPPER_KEYS:
             found += _texts(item)
-        elif not (
-            (name == "type" and item in _BLOCK_TYPES)
-            or (name in ("exitCode", "isError") and isinstance(item, (int, float)))
-            or (name in ("data", "blob") and isinstance(item, str) and _BASE64_RE.fullmatch(item))
-            or (name == "mimeType" and isinstance(item, str) and re.fullmatch(r"[\w.+-]{1,40}/[\w.+-]{1,60}", item))
-        ):
+        elif not ((name == "type" and item in _BLOCK_TYPES)
+                  or (name in ("exitCode", "isError") and isinstance(item, (int, float)))):
             found += [name, *_texts(item)]
     return found
+
+
+def _is_picture(block) -> bool:
+    return (isinstance(block, tuple) and sorted(name for name, _ in block) == ["data", "mimeType", "type"]
+            and dict(block)["type"] in ("image", "audio"))
 
 
 def _extract_web_text(event: dict) -> str:
@@ -2089,8 +2116,15 @@ def _extract_web_text(event: dict) -> str:
         parsed = json.loads(raw, object_pairs_hook=tuple)
         if not isinstance(parsed, (tuple, list, str)):
             return raw  # the output itself is a bare number or word
-        if isinstance(parsed, tuple) and ("redacted", True) in parsed and {n for n, _ in parsed} <= {"redacted", "isError"}:
-            return ""  # a cloud agent hides HTTP MCP results from hooks
+        if isinstance(parsed, tuple):
+            if sorted(name for name, _ in parsed) in (["redacted"], ["isError", "redacted"]) and all(
+                    isinstance(item, bool) for _, item in parsed):
+                return ""  # a cloud agent hides HTTP MCP results from hooks
+            if _is_mcp(event):
+                # Cursor writes this JSON, so a picture in it is one: a page can't pretend.
+                parsed = tuple((name, [b for b in item if not _is_picture(b)])
+                               if name == "content" and isinstance(item, list) else (name, item)
+                               for name, item in parsed)
         return "\n".join(text for text in _texts(parsed) if text)
     except (ValueError, RecursionError):  # not JSON, or nested too deep to read as JSON
         return raw
@@ -2171,10 +2205,16 @@ def handle_code_scan(event: dict) -> None:
 
 
 def handle_post_tool_use(event: dict) -> None:
-    """postToolUse and postToolUseFailure (a failed command still wrote its downloads)."""
+    """postToolUse and postToolUseFailure (a failed command still wrote its downloads, and a
+    failed fetch may quote the page)."""
     event = _normalize("", event)
     tool_name = str(event.get("tool_name") or "")
+    # Refused, so it never ran: the "output" is only the refusal, often our own.
+    refused = (_EVENT == "postToolUseFailure" and event.get("failure_type") == "permission_denied"
+               and not event.get("duration"))
     if tool_name in _WEB_TOOLS or _is_mcp_fetch_tool(tool_name):
+        if refused:
+            _allow()
         handle_web_content(event)
     if tool_name == "Write" and _EVENT != "postToolUseFailure":
         handle_code_scan(event)
@@ -2183,8 +2223,7 @@ def handle_post_tool_use(event: dict) -> None:
         # A failure may mean the user refused, so only a success proves an approval.
         if _EVENT != "postToolUseFailure":
             _redeem_pending(event["session_id"], command)
-        elif event.get("failure_type") == "permission_denied" and not event.get("duration"):
-            # Refused, so it never ran: the "output" is only the refusal, often our own.
+        elif refused:
             _take_fetch_state(event)
             _allow()
         _remember_folder(event, command)
