@@ -9,4 +9,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # os.getenv(name, default) returns "" for an empty variable, which breaks every call.)
 : "${AGENTGUARDS_URL:=https://prod.agentguards.co}"
 export AGENTGUARDS_URL
-exec python3 "$here/agentguards_codex_hook.py" "$event"
+# The installer's own Python (for a Mac without one), else python3.
+py="${HOME:-}/.agentguards/python/bin/python3"
+[ -x "$py" ] || py=python3
+exec "$py" "$here/agentguards_codex_hook.py" "$event"

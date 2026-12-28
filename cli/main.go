@@ -94,7 +94,7 @@ func selectAgents(only string) ([]*Agent, error) {
 	var picked []*Agent
 	for _, a := range allAgents() {
 		if want[a.ID] {
-			if _, err := lookPath(a.Binary); err != nil {
+			if _, err := agentPath(a.Binary); err != nil {
 				return nil, fmt.Errorf("%s isn't installed (no %q on PATH)", a.Name, a.Binary)
 			}
 			picked = append(picked, a)
@@ -211,15 +211,29 @@ func cmdInstall(args []string, out io.Writer, in io.Reader) error {
 		return err
 	}
 	if len(agents) == 0 {
-		return fmt.Errorf("no supported coding agent found on this computer.\n  The installer sets up Claude Code and Codex — install one, then run this again.\n  (Using Gemini CLI, Copilot CLI or OpenCode? Set those up by hand: https://agentguards.co/docs)")
+		if desktopClaudeWaiting() {
+			return errors.New("the Claude desktop app is here, but its Code tab was never opened, and that is what AgentGuards protects.\n  Open the Claude app, start a session in the Code tab, then run this again")
+		}
+		return fmt.Errorf("no supported coding agent found on this computer.\n  The installer sets up Claude Code (in a terminal or in the Claude desktop app) and Codex (in a terminal or, on a Mac, in the ChatGPT desktop app) — install one, then run this again.\n  (Using Gemini CLI, Copilot CLI or OpenCode? Set those up by hand: https://agentguards.co/docs)")
 	}
 
 	fmt.Fprintf(out, "AgentGuards installer %s\n\nFound:\n", version)
 	for _, a := range agents {
-		fmt.Fprintf(out, "  • %s\n", a.Name)
+		note, _ := desktopNote(a)
+		fmt.Fprintf(out, "  • %s%s\n", a.Name, note)
 	}
 	fmt.Fprintln(out, "\nThis will sign you in to AgentGuards, install the AgentGuards plugin into each of these,")
 	fmt.Fprintln(out, "and save your API key to ~/.agentguards/credentials.json (readable only by you).")
+	ownPlugins, ownPy := needsOwnPlugins(), needsOwnPython()
+	if ownPlugins || ownPy {
+		what := "the plugin"
+		if ownPlugins && ownPy {
+			what = "the plugin and a private copy of Python (about 25 MB)"
+		} else if ownPy {
+			what = "a private copy of Python (about 21 MB)"
+		}
+		fmt.Fprintf(out, "It also downloads %s into ~/.agentguards,\nso you don't need to install anything else.\n", what)
+	}
 	if !*yes {
 		ok, err := confirm(in, out, "\nContinue?")
 		if err != nil {
@@ -246,8 +260,26 @@ func cmdInstall(args []string, out io.Writer, in io.Reader) error {
 		fmt.Fprintln(out, "  Delete that file to have Codex use the key you just saved.")
 	}
 
+	if ownPy {
+		fmt.Fprint(out, "Downloading Python... ")
+		if err := installOwnPython(); err != nil {
+			fmt.Fprintln(out, "✗")
+			return fmt.Errorf("%w.\n  Nothing was set up. Run this again to retry", err)
+		}
+		fmt.Fprintln(out, "✓")
+	}
+	if ownPlugins {
+		fmt.Fprint(out, "Downloading the plugin... ")
+		if err := fetchOwnPlugins(); err != nil {
+			fmt.Fprintln(out, "✗")
+			return fmt.Errorf("%w.\n  Nothing was set up. Run this again to retry", err)
+		}
+		fmt.Fprintln(out, "✓")
+	}
+
 	var failed []string
 	var next []string
+	codexWaits := false // set up, but Codex won't run it before the user trusts it
 	for _, a := range agents {
 		fmt.Fprintf(out, "Setting up %s... ", a.Name)
 		if err := a.Install(); err != nil {
@@ -256,8 +288,23 @@ func cmdInstall(args []string, out io.Writer, in io.Reader) error {
 			continue
 		}
 		fmt.Fprintln(out, "✓")
-		if a.NextStep != "" {
-			next = append(next, a.NextStep)
+		inApp, step := desktopNote(a)
+		if step == "" {
+			step = a.NextStep
+		}
+		if step != "" {
+			next = append(next, step)
+		}
+		if a.ID == "codex" {
+			off, _, err := codexHooksOff()
+			codexWaits = off > 0
+			switch {
+			case err == nil && off == 0: // trusted earlier
+			case inApp != "":
+				next = append(next, trustInApp+" The app doesn't ask you to, and until you do, nothing in Codex is screened.")
+			default:
+				next = append(next, "When Codex asks you to trust the AgentGuards hooks, accept it, or nothing in Codex is screened.")
+			}
 		}
 	}
 
@@ -271,9 +318,20 @@ func cmdInstall(args []string, out io.Writer, in io.Reader) error {
 		}
 	}
 	if len(failed) > 0 {
-		return fmt.Errorf("could not set up: %s. The rest are protected. Run `agentguards doctor` for details", strings.Join(failed, ", "))
+		rest := "The rest are set up."
+		if len(failed) == len(agents) {
+			rest = "Nothing new is protected."
+		}
+		return fmt.Errorf("could not set up: %s. %s Run `agentguards doctor` for details", strings.Join(failed, ", "), rest)
 	}
-	fmt.Fprintln(out, "\n✓ Done. AgentGuards now screens your agents' prompts, commands and fetched web content.")
+	switch {
+	case codexWaits && len(agents) == 1:
+		fmt.Fprintln(out, "\nAlmost done. Nothing is screened until you trust the hooks in Codex, as described above.")
+	case codexWaits:
+		fmt.Fprintln(out, "\n✓ Done, except for Codex: nothing in it is screened until you trust the hooks, as described above.")
+	default:
+		fmt.Fprintln(out, "\n✓ Done. AgentGuards now screens your agents' prompts, commands and fetched web content.")
+	}
 	fmt.Fprintln(out, "  Check anytime with: agentguards doctor")
 	return nil
 }
@@ -327,6 +385,9 @@ func cmdUninstall(args []string, out io.Writer, in io.Reader) error {
 		// A plugin still installed without its key blocks (Codex) or stops
 		// screening (Claude) — keep the key until it's really gone.
 		return fmt.Errorf("could not fully remove from: %s. Your saved key was kept so those plugins keep working; run uninstall again once they're removed", strings.Join(failed, ", "))
+	}
+	if err := removeOwnDirs(); err != nil {
+		return err
 	}
 	if !*keepKey {
 		if err := removeCredentials(); err != nil {

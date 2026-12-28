@@ -255,7 +255,7 @@ def _resolve_url() -> str:
 AGENTGUARDS_URL = _resolve_url()
 # This plugin's version, sent with every request ("claude-code/py/<version>") so the API
 # can tell an outdated plugin how to update. Must equal plugin.json (a test checks).
-_PLUGIN_VERSION = "0.2.48"
+_PLUGIN_VERSION = "0.2.49"
 
 
 def _resolve_api_key() -> str:

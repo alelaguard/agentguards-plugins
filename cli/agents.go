@@ -41,7 +41,11 @@ type Agent struct {
 
 // run executes an agent CLI and returns its combined output. Swapped in tests.
 var run = func(name string, args ...string) (string, error) {
-	cmd := exec.Command(name, args...)
+	bin := name
+	if p, err := agentPath(name); err == nil {
+		bin = p
+	}
+	cmd := exec.Command(bin, args...)
 	cmd.Stdin = nil
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -58,9 +62,16 @@ var lookPath = exec.LookPath
 // Limits, since this is a test aid: it only applies when the marketplace isn't
 // registered yet (use a clean home), and it does NOT make Codex install local
 // code — the Codex marketplace pins its plugin to GitHub main (git-subdir).
+//
+// Without Git it is the copy the installer downloaded itself (bare.go).
 func pluginSource() (local string, ok bool) {
-	p := os.Getenv("AGENTGUARDS_PLUGIN_SOURCE")
-	return p, p != ""
+	if p := os.Getenv("AGENTGUARDS_PLUGIN_SOURCE"); p != "" {
+		return p, true
+	}
+	if needsOwnPlugins() {
+		return ownDir("plugins"), true
+	}
+	return "", false
 }
 
 func lastLines(s string, n int) string {
@@ -78,11 +89,11 @@ func allAgents() []*Agent {
 	return []*Agent{claudeAgent(), codexAgent()}
 }
 
-// detectAgents returns the agents whose CLI is on PATH.
+// detectAgents returns the agents whose CLI is on PATH or inside their desktop app.
 func detectAgents() []*Agent {
 	var found []*Agent
 	for _, a := range allAgents() {
-		if _, err := lookPath(a.Binary); err == nil {
+		if _, err := agentPath(a.Binary); err == nil {
 			found = append(found, a)
 		}
 	}
@@ -151,11 +162,16 @@ func claudeAgent() *Agent {
 			return err
 		},
 		Uninstall: func() error {
-			if st, err := state(); err != nil || st == notInstalled {
+			st, err := state()
+			if err != nil {
 				return err
 			}
-			_, err := run("claude", "plugin", "uninstall", plugin)
-			return err
+			if st != notInstalled {
+				if _, err := run("claude", "plugin", "uninstall", plugin); err != nil {
+					return err
+				}
+			}
+			return forgetOwnPlugins("claude", "agentguards")
 		},
 		NextStep: "Restart any open Claude Code sessions.",
 	}
@@ -191,9 +207,20 @@ const codexMinVersion = "0.2.18"
 
 var semverRe = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
+// codexPlugins lists our marketplace only. Without -m, a signed-in Codex first loads the
+// whole plugin directory from OpenAI, which took over a minute (2026-12-27), and an install
+// asks several times.
+func codexPlugins() (string, error) {
+	out, err := run("codex", "plugin", "list", "-m", "agentguards-codex")
+	if err != nil && strings.Contains(out, "unexpected argument") { // an older Codex
+		return run("codex", "plugin", "list")
+	}
+	return out, err
+}
+
 // codexPluginVersion reads the installed version from `codex plugin list`, "" if unknown.
 func codexPluginVersion() string {
-	out, err := run("codex", "plugin", "list")
+	out, err := codexPlugins()
 	if err != nil {
 		return ""
 	}
@@ -225,10 +252,10 @@ func versionLess(a, b string) bool {
 }
 
 func codexAgent() *Agent {
-	const plugin = "agentguards-codex@agentguards-codex"
+	const plugin = codexPlugin
 	// `codex plugin list` prints e.g. "agentguards-codex@agentguards-codex  installed, enabled  0.2.15".
 	state := func() (installState, error) {
-		out, err := run("codex", "plugin", "list")
+		out, err := codexPlugins()
 		if err != nil {
 			return notInstalled, err
 		}
@@ -272,6 +299,13 @@ func codexAgent() *Agent {
 			}
 			switch st {
 			case installedEnabled:
+				// Codex runs its own copy of the plugin and only refreshes it from a Git
+				// marketplace. From our folder (bare.go), adding it again does that, and
+				// keeps the trust in its hooks.
+				if own := ownDir("plugins"); own != "" && strings.Contains(out, own) {
+					_, err := run("codex", "plugin", "add", plugin)
+					return err
+				}
 				// Codex has no plugin update command: an install older than
 				// codexMinVersion is replaced (Codex may then ask to re-trust
 				// the hooks once — that's its own safety check).
@@ -296,14 +330,18 @@ func codexAgent() *Agent {
 			return nil
 		},
 		Uninstall: func() error {
-			if st, err := state(); err != nil || st == notInstalled {
+			st, err := state()
+			if err != nil {
 				return err
 			}
-			_, err := run("codex", "plugin", "remove", plugin)
-			return err
+			if st != notInstalled {
+				if _, err := run("codex", "plugin", "remove", plugin); err != nil {
+					return err
+				}
+			}
+			return forgetOwnPlugins("codex", "agentguards-codex")
 		},
-		// Codex asks once before running newly installed hooks. That is the user's
-		// decision to make, so the installer never bypasses it.
-		NextStep: "Restart Codex. On first launch it asks you to trust the AgentGuards hooks — accept it, or nothing is screened.",
+		// Codex runs new hooks only once the user trusts them: see codextrust.go.
+		NextStep: "Restart Codex.",
 	}
 }

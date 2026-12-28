@@ -27,6 +27,10 @@ func withHome(t *testing.T) string {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("AGENTGUARDS_API_KEY", "")
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	// Where os.UserConfigDir looks, so that a real Claude desktop app isn't found.
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
 	return home
 }
 
@@ -246,8 +250,8 @@ func TestClaudeReinstallIsIdempotent(t *testing.T) {
 
 func TestCodexInstallAndDetection(t *testing.T) {
 	f := &fakeRunner{replies: map[string]string{
-		"codex plugin marketplace list": "MARKETPLACE ROOT\nopenai-curated /x\n",
-		"codex plugin list":             "PLUGIN STATUS\nagentguards-codex@agentguards-codex  not installed\n",
+		"codex plugin marketplace list":          "MARKETPLACE ROOT\nopenai-curated /x\n",
+		"codex plugin list -m agentguards-codex": "PLUGIN STATUS\nagentguards-codex@agentguards-codex  not installed\n",
 	}}
 	f.install(t)
 	if err := codexAgent().Install(); err != nil {
@@ -263,7 +267,7 @@ func TestCodexInstallAndDetection(t *testing.T) {
 		}
 	}
 	// "not installed" must not read as installed.
-	f.replies["codex plugin list"] = "agentguards-codex@agentguards-codex  installed, enabled  0.2.15\n"
+	f.replies["codex plugin list -m agentguards-codex"] = "agentguards-codex@agentguards-codex  installed, enabled  0.2.15\n"
 	if st, _ := codexAgent().State(); st != installedEnabled {
 		t.Fatal("installed, enabled should be detected")
 	}
@@ -309,7 +313,7 @@ func TestCodexRefreshFailureDoesNotFailAnExistingInstall(t *testing.T) {
 			return "agentguards-codex /x\n", nil
 		case "codex plugin marketplace upgrade agentguards-codex":
 			return "", io.ErrUnexpectedEOF // e.g. not a git marketplace
-		case "codex plugin list":
+		case "codex plugin list -m agentguards-codex":
 			return "agentguards-codex@agentguards-codex  installed, enabled  0.2.18\n", nil
 		}
 		t.Fatalf("unexpected command %q", cmd)
@@ -342,8 +346,8 @@ func TestDisabledClaudePluginIsReEnabled(t *testing.T) {
 
 func TestDisabledCodexPluginIsReportedNotSilentlyAccepted(t *testing.T) {
 	f := &fakeRunner{replies: map[string]string{
-		"codex plugin marketplace list": "agentguards-codex /x\n",
-		"codex plugin list":             "agentguards-codex@agentguards-codex  installed, disabled  0.2.15\n",
+		"codex plugin marketplace list":          "agentguards-codex /x\n",
+		"codex plugin list -m agentguards-codex": "agentguards-codex@agentguards-codex  installed, disabled  0.2.15\n",
 	}}
 	f.install(t)
 	err := codexAgent().Install()
@@ -363,7 +367,7 @@ func TestCodexRefreshFailureStillInstallsWhenMissing(t *testing.T) {
 			return "agentguards-codex /x\n", nil
 		case "codex plugin marketplace upgrade agentguards-codex":
 			return "", io.ErrUnexpectedEOF
-		case "codex plugin list":
+		case "codex plugin list -m agentguards-codex":
 			return "agentguards-codex@agentguards-codex  not installed\n", nil
 		}
 		return "", nil
@@ -450,7 +454,7 @@ func TestUninstallKeepsTheKeyIfARemovalFailed(t *testing.T) {
 		switch cmd {
 		case "claude plugin list --json":
 			return `[{"id":"agentguards-claude@agentguards","enabled":true}]`, nil
-		case "codex plugin list":
+		case "codex plugin list -m agentguards-codex":
 			return "agentguards-codex@agentguards-codex  installed, enabled\n", nil
 		case "codex plugin remove agentguards-codex@agentguards-codex":
 			return "", io.ErrUnexpectedEOF
@@ -530,8 +534,8 @@ func TestVersionLess(t *testing.T) {
 
 func TestOldCodexPluginIsUpgradedOnReinstall(t *testing.T) {
 	f := &fakeRunner{replies: map[string]string{
-		"codex plugin marketplace list": "agentguards-codex /x\n",
-		"codex plugin list":             "agentguards-codex@agentguards-codex  installed, enabled  0.2.15  https://github.com/...\n",
+		"codex plugin marketplace list":          "agentguards-codex /x\n",
+		"codex plugin list -m agentguards-codex": "agentguards-codex@agentguards-codex  installed, enabled  0.2.15  https://github.com/...\n",
 	}}
 	f.install(t)
 	if err := codexAgent().Install(); err != nil {
@@ -546,8 +550,8 @@ func TestOldCodexPluginIsUpgradedOnReinstall(t *testing.T) {
 
 func TestCurrentCodexPluginIsLeftAlone(t *testing.T) {
 	f := &fakeRunner{replies: map[string]string{
-		"codex plugin marketplace list": "agentguards-codex /x\n",
-		"codex plugin list":             "agentguards-codex@agentguards-codex  installed, enabled  0.2.18\n",
+		"codex plugin marketplace list":          "agentguards-codex /x\n",
+		"codex plugin list -m agentguards-codex": "agentguards-codex@agentguards-codex  installed, enabled  0.2.18\n",
 	}}
 	f.install(t)
 	codexAgent().Install()
@@ -774,8 +778,8 @@ func TestDoctorOfflineTextSaysTheKeyWasNotTested(t *testing.T) {
 	pythonWorks = func(string) bool { return true }
 	defer func() { pythonWorks = oldPy }()
 	f := &fakeRunner{replies: map[string]string{
-		"claude plugin list --json": `[{"id":"agentguards-claude@agentguards","enabled":true}]`,
-		"codex plugin list":         "agentguards-codex@agentguards-codex  installed, enabled  9.9.9\n",
+		"claude plugin list --json":              `[{"id":"agentguards-claude@agentguards","enabled":true}]`,
+		"codex plugin list -m agentguards-codex": "agentguards-codex@agentguards-codex  installed, enabled  9.9.9\n",
 	}}
 	f.install(t)
 	var out bytes.Buffer
@@ -799,7 +803,7 @@ func TestDoctorJSONMarksAnOutdatedCodexPlugin(t *testing.T) {
 	}
 	defer func() { lookPath = oldLook }()
 	f := &fakeRunner{replies: map[string]string{
-		"codex plugin list": "agentguards-codex@agentguards-codex  installed, enabled  0.2.15\n",
+		"codex plugin list -m agentguards-codex": "agentguards-codex@agentguards-codex  installed, enabled  0.2.15\n",
 	}}
 	f.install(t)
 	var out bytes.Buffer
@@ -822,8 +826,8 @@ func doctorJSON(t *testing.T, extra ...string) doctorReport {
 	lookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
 	t.Cleanup(func() { lookPath = oldLook })
 	f := &fakeRunner{replies: map[string]string{
-		"claude plugin list --json": `[{"id":"agentguards-claude@agentguards","enabled":true}]`,
-		"codex plugin list":         "agentguards-codex@agentguards-codex  installed, enabled  9.9.9\n",
+		"claude plugin list --json":              `[{"id":"agentguards-claude@agentguards","enabled":true}]`,
+		"codex plugin list -m agentguards-codex": "agentguards-codex@agentguards-codex  installed, enabled  9.9.9\n",
 	}}
 	f.install(t)
 	var out bytes.Buffer

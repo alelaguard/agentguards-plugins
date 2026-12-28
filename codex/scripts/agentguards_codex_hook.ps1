@@ -635,7 +635,7 @@ function Read-Event {
 # --- Codex-specific ---------------------------------------------------------------------
 
 # This plugin's version (must equal plugin.json; a test checks), sent as codex/ps1/<version>.
-$PluginVersion = '0.2.32'
+$PluginVersion = '0.2.33'
 $script:ClientName = 'codex/ps1/' + $PluginVersion
 # (_setting(...) or default), as in the Python hook: unset or EMPTY means the default.
 $script:AgentGuardsUrl = Get-ResolvedUrl

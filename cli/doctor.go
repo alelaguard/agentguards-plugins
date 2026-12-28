@@ -23,20 +23,22 @@ func hookRuntimeWarning() string {
 	if runtime.GOOS == "windows" {
 		return ""
 	}
-	if pythonWorks("python3") {
+	if ownPythonWorks() || pythonWorks("python3") {
 		return ""
 	}
-	return "python3 isn't installed (or is only a placeholder that asks you to install it), and the AgentGuards hooks for Claude Code and Codex need it. Until it is, neither is protected. Install Python 3, then restart your agent."
+	return "python3 isn't installed (or is only a placeholder that asks you to install it), and the AgentGuards hooks for Claude Code and Codex need it. Until it is, neither is protected. Install Python 3 (on a Mac, `agentguards install` brings its own), then restart your agent."
 }
 
 // pythonWorks runs the interpreter rather than trusting PATH: Windows ships
 // python/python3 placeholders that only open the Microsoft Store, and a fresh Mac's
-// python3 only offers to install the developer tools. Neither can run a hook.
+// python3 only offers to install the developer tools (so it isn't even started: that
+// would open Apple's window). Neither can run a hook.
 var pythonWorks = func(name string) bool {
 	path, err := lookPath(name)
-	if err != nil {
-		return false
-	}
+	return err == nil && !isPlaceholder(path) && pythonRuns(path)
+}
+
+func pythonRuns(path string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, path, "--version").CombinedOutput()
@@ -65,7 +67,7 @@ type doctorReport struct {
 type doctorAgent struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
-	// "enabled" (protected), "disabled", "not_installed", "error" (couldn't check),
+	// "enabled" (protected, unless HooksOff), "disabled", "not_installed", "error" (couldn't check),
 	// or "not_found" (the agent's CLI isn't on PATH).
 	State string `json:"state"`
 	// Outdated: the plugin is installed but older than this installer requires
@@ -82,7 +84,10 @@ type doctorAgent struct {
 	// hook uses another AgentGuards server, so its key isn't sent or checked).
 	// Omitted when not checked.
 	KeyStatus string `json:"key_status,omitempty"`
-	Error     string `json:"error,omitempty"`
+	// HooksOff (Codex): how many of our hooks Codex doesn't run, because the user hasn't
+	// trusted them or switched them off. The state is still "enabled".
+	HooksOff int    `json:"hooks_off,omitempty"`
+	Error    string `json:"error,omitempty"`
 }
 
 type doctorCheck struct {
@@ -252,7 +257,22 @@ func runDoctor(checkKeys, checkAgentKeys bool, emit func(doctorCheck)) *doctorRe
 			bad("%s: couldn't check (%v)", a.Name, firstLine(err.Error()))
 		case st == installedEnabled:
 			ag.State = "enabled"
-			ok("%s: AgentGuards installed", a.Name)
+			if a.ID != "codex" {
+				ok("%s: AgentGuards installed", a.Name)
+				break
+			}
+			off, all, err := codexHooksOff()
+			ag.HooksOff = off
+			switch {
+			case err != nil:
+				ok("Codex: AgentGuards installed. Couldn't see whether you trusted its hooks (%v); without that, nothing is screened. %s %s", err, trustInApp, trustInTerminal)
+			case off == all:
+				bad("Codex: AgentGuards is installed, but you haven't trusted its hooks yet, so nothing is screened. %s %s", trustInApp, trustInTerminal)
+			case off > 0:
+				bad("Codex: AgentGuards is installed, but %d of its %d hooks are off or not trusted, so not everything is screened. %s %s", off, all, trustInApp, trustInTerminal)
+			default:
+				ok("Codex: AgentGuards installed, and its hooks are trusted")
+			}
 		case st == installedDisabled:
 			ag.State = "disabled"
 			bad("%s: AgentGuards is installed but DISABLED — nothing is screened. Run `agentguards install` to re-enable it", a.Name)
@@ -351,6 +371,9 @@ func codexTokenFileKey() string {
 func hookRuntimeName() string {
 	if runtime.GOOS == "windows" {
 		return "PowerShell"
+	}
+	if ownPythonWorks() {
+		return "AgentGuards' own python3"
 	}
 	return "python3"
 }

@@ -19,6 +19,18 @@ set -u
 event="${1:-}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Sets $py to the Python that runs the hooks, "" if there is none: the installer's own copy
+# (for a Mac without Python), else python3. On a Mac without Apple's developer tools
+# /usr/bin/python3 only opens a window that offers them, so there it doesn't count.
+find_python() {
+  py="${HOME:-}/.agentguards/python/bin/python3"
+  if [ -x "$py" ]; then return; fi
+  py="$(command -v python3 2>/dev/null)"
+  case "${OSTYPE:-}:$py" in
+    darwin*:/usr/bin/python3) /usr/bin/xcode-select -p >/dev/null 2>&1 || py="" ;;
+  esac
+}
+
 # LLM usage reports (agentguards_usage.py) — opt-in, Linux/macOS only for now.
 #   They must cost nothing while tracking is off. The marker file exists only while
 #   the dashboard has it on. Without it, UsageTick (after EVERY tool call) ends here
@@ -33,7 +45,8 @@ case "$event" in
       cfg="${HOME}/.claude/agentguards_usage_config.json"
       if [ -f "$cfg" ] && [ -n "$(find "$cfg" -mmin -60 2>/dev/null)" ]; then exit 0; fi
     fi
-    command -v python3 >/dev/null 2>&1 || exit 0
+    find_python
+    [ -n "$py" ] || exit 0
     ;;
 esac
 
@@ -44,8 +57,9 @@ if [ "${OS:-}" = "Windows_NT" ]; then
   exit $?
 fi
 
-if command -v python3 >/dev/null 2>&1; then
-  python3 "$here/agentguards_hook.py" "$event"
+find_python
+if [ -n "$py" ]; then
+  "$py" "$here/agentguards_hook.py" "$event"
   exit $?
 fi
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.49
+
+- Works on a Mac without Python when AgentGuards was set up with our installer, which brings its own copy. Before, the plugin needed Apple's developer tools there.
+
 ## 0.2.48
 
 **Security fix: update recommended.**
