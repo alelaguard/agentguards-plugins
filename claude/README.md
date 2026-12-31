@@ -115,9 +115,8 @@ Web fetches (since 0.2.35), when web scan is enabled for your account:
   it is certain the command wrote it and the original was safely kept; otherwise
   it is left as it is and Claude is told not to read it. Reading the quarantine
   folder (Bash, Read, Grep) is denied. Personal data alone (a byline, a
-  maintainer's name) never quarantines a file. Not covered yet: other download
-  tools (`aria2c`, HTTPie), `wget -r` / `-i`, commands run through `bash -c` or
-  `xargs`, and downloads left running in the background.
+  maintainer's name) never quarantines a file. Not every way of
+  downloading a file is covered.
 
 Fetch tools from MCP servers (names containing `fetch`, `browse`, `scrape`,
 `web_`, `url` or `http`) are checked the same way.
@@ -133,7 +132,7 @@ Checking content means sending it to AgentGuards. The hooks send these to
 | You submit a prompt | The prompt text |
 | Before a Bash command runs | The command line |
 | Before a web fetch (WebFetch, `curl`/`wget`, MCP fetch tools) | The URL(s) |
-| After a web fetch | The fetched page or tool output, and the text of files the fetch wrote (up to 1 MB; the first and last 512 KB of a bigger file) |
+| After a web fetch | The fetched page or tool output, and the text of files the fetch wrote (up to 1 MB per file) |
 | After Claude writes or edits a file | The file's path and new content |
 | Before Claude opens an image or PDF (`Read` of `.png` `.jpg` `.jpeg` `.gif` `.webp` `.pdf`, or a Bash command that names one, e.g. `pdftotext report.pdf`) | The file itself, up to 5 MB (larger files: only its type and that it was too large). Not stored. Nothing is sent if your account has turned file scanning off on the Checks page. |
 

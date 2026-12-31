@@ -214,7 +214,7 @@ func cmdInstall(args []string, out io.Writer, in io.Reader) error {
 		if desktopClaudeWaiting() {
 			return errors.New("the Claude desktop app is here, but its Code tab was never opened, and that is what AgentGuards protects.\n  Open the Claude app, start a session in the Code tab, then run this again")
 		}
-		return fmt.Errorf("no supported coding agent found on this computer.\n  The installer sets up Claude Code (in a terminal or in the Claude desktop app) and Codex (in a terminal or, on a Mac, in the ChatGPT desktop app) — install one, then run this again.\n  (Using Gemini CLI, Copilot CLI or OpenCode? Set those up by hand: https://agentguards.co/docs)")
+		return fmt.Errorf("no supported coding agent found on this computer.\n  The installer sets up Claude Code (in a terminal or in the Claude desktop app) and Codex (in a terminal or, on a Mac, in the ChatGPT desktop app) — install one, then run this again.\n  (Using Cursor? Set it up by hand: https://agentguards.co/docs)")
 	}
 
 	fmt.Fprintf(out, "AgentGuards installer %s\n\nFound:\n", version)

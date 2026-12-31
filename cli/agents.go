@@ -82,9 +82,8 @@ func lastLines(s string, n int) string {
 	return strings.Join(lines, "\n")
 }
 
-// The agents the installer sets up. Gemini CLI, Copilot CLI and OpenCode
-// plugins exist too, but are installed by hand (see their pages on
-// agentguards.co) — the installer deliberately covers Claude Code and Codex only.
+// The agents the installer sets up. The Cursor plugin is installed by hand (see its page
+// on agentguards.co) — the installer deliberately covers Claude Code and Codex only.
 func allAgents() []*Agent {
 	return []*Agent{claudeAgent(), codexAgent()}
 }

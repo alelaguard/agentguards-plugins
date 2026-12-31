@@ -5,7 +5,7 @@ the one that applies to that folder.
 
 | Folder | Licence |
 |---|---|
-| `claude/`, `claude-directory/`, `codex/`, `cursor/`, `gemini/`, `copilot/`, `opencode/` (hosted plugins) | [Functional Source License 1.1, MIT Future License](https://fsl.software) (`FSL-1.1-MIT`), see each folder's `LICENSE` |
+| `claude/`, `claude-directory/`, `codex/`, `cursor/` (hosted plugins) | [Functional Source License 1.1, MIT Future License](https://fsl.software) (`FSL-1.1-MIT`), see each folder's `LICENSE` |
 | Everything else (`cli/`, `deploy/`, `tests/`, CI) | MIT, see the root [`LICENSE`](./LICENSE) |
 
 ## What FSL means for you
@@ -29,6 +29,9 @@ the MIT licence it was published with:
 | `@agentguardsco/opencode-plugin` | 0.1.8 | 0.1.9 |
 | `agentguards-gemini` | 0.1.9 | next release |
 | `agentguards-copilot` | 0.1.7 | next release |
+
+The Gemini CLI, Copilot CLI and OpenCode plugins were retired on 2026-12-31 and are no longer in
+this repository. The licence of every version already released stays as it was.
 
 ## Self-hosted appliance customers
 

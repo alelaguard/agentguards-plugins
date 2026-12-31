@@ -1,9 +1,9 @@
 # AgentGuards — guardrails for AI coding agents
 
 **Stop prompt injection, secret leaks and destructive commands before your coding agent acts on them.**
-Works with Claude Code, OpenAI Codex, Gemini CLI, GitHub Copilot CLI and OpenCode.
+Works with Claude Code, OpenAI Codex and Cursor.
 
-[![Agents: Claude Code · Codex · Gemini CLI · Copilot CLI · OpenCode](https://img.shields.io/badge/agents-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Gemini%20CLI%20%C2%B7%20Copilot%20CLI%20%C2%B7%20OpenCode-0f766e)](#install--one-line-per-agent)
+[![Agents: Claude Code · Codex · Cursor](https://img.shields.io/badge/agents-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Cursor-0f766e)](#install)
 [![License: FSL-1.1-MIT (plugins) · MIT (everything else)](https://img.shields.io/badge/license-FSL--1.1--MIT%20%C2%B7%20MIT-informational)](./LICENSING.md)
 
 Your agent reads web pages, PDFs, images and tool output you never see. Any of them can carry
@@ -31,26 +31,24 @@ The file is blocked before Claude reads it.*
 | The agent is about to… | AgentGuards |
 |---|---|
 | Read a web page with hidden "ignore your instructions and…" text | Withholds the page, or strips the injected text, before the agent acts on it |
-| Open a PDF or screenshot carrying injected instructions (including text hidden from human eyes)\* | Blocks the file before the agent opens it |
+| Open a PDF or screenshot carrying injected instructions (including text hidden from human eyes) | Blocks the file before the agent opens it |
 | Run `curl` or `wget` with a real API key or token in what it sends out | Stops it and asks you first — naming the kind of secret and where it was going |
 | Run `rm -rf ~` or another destructive command | Blocks it before it runs; anything outside a safe baseline waits for your approval |
 | Act on a prompt that is a jailbreak or prompt-injection attempt | Blocks the prompt |
-| Write code containing a hardcoded secret or a known-vulnerable pattern\* | Flags it right after the write |
+| Write code containing a hardcoded secret or a known-vulnerable pattern | Flags it right after the write |
 
-\* Claude Code and Codex. Everything else in the table: all five agents.
+This is what Claude Code and Codex get. Cursor gets part of it: see [the Cursor plugin](./cursor/README.md).
 
 Every block tells the agent — and you — what was stopped and why. Blocks are fail-closed by
 default; set `AGENTGUARDS_FAIL_OPEN=true` if you prefer availability over enforcement.
 
-## Install — one line per agent
+## Install
 
 | Agent | Install |
 |---|---|
 | **Claude Code, Codex** (macOS, Linux) | `curl -fsSL https://agentguards.co/install.sh \| sh` |
 | **Claude Code, Codex** (Windows PowerShell) | `irm https://agentguards.co/install.ps1 \| iex` |
-| **GitHub Copilot CLI** | `copilot plugin install alelaguard/agentguards-plugins:copilot` |
-| **OpenCode** | `opencode plugin @agentguardsco/opencode-plugin` |
-| **Gemini CLI** | `git clone https://github.com/alelaguard/agentguards-plugins.git && gemini extensions link agentguards-plugins/gemini` |
+| **Cursor** (macOS, Linux) | By hand: [the steps](./cursor/README.md) |
 
 **Claude Code and Codex:** the installer signs you in through your browser, adds the plugin to
 whichever of the two you have, and saves your key. Nothing to copy or paste.
@@ -59,14 +57,6 @@ whichever of the two you have, and saves your key. Nothing to copy or paste.
 tools to call when it decides a check is needed; it doesn't screen anything automatically. For
 automatic screening of every prompt, command and fetched page, run the installer above (it adds
 `agentguards-claude`) and remove the directory edition in `/plugin`, so nothing is checked twice.
-
-**Copilot CLI, OpenCode and Gemini CLI** also need a key.
-[Create a free account](https://agentguards.co/sign-up?utm_source=github&utm_medium=readme&utm_campaign=plugins_repo&utm_content=install_key),
-copy a key from the dashboard, and add it to your shell profile:
-
-```
-export AGENTGUARDS_API_KEY=ag_your_token_here
-```
 
 New accounts start with 1,000 free requests.
 
@@ -87,7 +77,12 @@ codex plugin marketplace add alelaguard/agentguards-plugins
 codex plugin add agentguards-codex@agentguards-codex
 ```
 
-Then set `AGENTGUARDS_API_KEY` as above.
+Then [create a free account](https://agentguards.co/sign-up?utm_source=github&utm_medium=readme&utm_campaign=plugins_repo&utm_content=install_key),
+copy a key from the dashboard, and add it to your shell profile:
+
+```
+export AGENTGUARDS_API_KEY=ag_your_token_here
+```
 </details>
 
 **Rolling out to a whole team?** On a Team plan, IT can put managed hooks on every laptop
@@ -95,7 +90,7 @@ with Intune, Jamf or a root script. Developers can't switch those hooks off in t
 and each laptop gets its own key. See [deploy/](./deploy/README.md).
 
 Full configuration per agent: [Claude Code](./claude/README.md) · [Codex](./codex/README.md) ·
-[Gemini CLI](./gemini/README.md) · [Copilot CLI](./copilot/README.md) · [OpenCode](./opencode/README.md)
+[Cursor](./cursor/README.md)
 
 ## How it works
 
@@ -126,10 +121,7 @@ without you reinstalling anything.
 | [`agentguards-claude`](./claude) | Claude Code | hosted | `0.2.49` | Enforcing hooks (input, Bash, web-content with pre-fetch URL check, image/PDF scan before Read or a shell command reads them, code scan). Opt-in LLM usage reports (counts only). No MCP server. |
 | [`agentguards`](./claude-directory) | Claude Code | hosted | `1.1.2` | **For Claude's plugin directory.** Security scan tools Claude calls when you ask (untrusted text, shell commands, code) via the AgentGuards MCP server, connected with your account. No hooks, so no automatic enforcement — for that, use `agentguards-claude` above. |
 | [`agentguards-codex`](./codex) | OpenAI Codex | hosted | `0.2.33` | Enforcing hooks (input, shell, web-content with pre-fetch URL check, image/PDF scan before view_image or a shell command reads them, code scan). No MCP server. |
-| [`agentguards-gemini`](./gemini) | Gemini CLI | hosted | `0.1.11` | MCP server + enforcing hooks (input, tool-call, web-content with pre-fetch URL check) and security instructions. |
-| [`agentguards-copilot`](./copilot) | GitHub Copilot CLI | hosted | `0.1.11` | MCP server + enforcing hooks (input, shell, web-content with pre-fetch URL check) and security instructions. |
 | [`agentguards`](./cursor) | Cursor (now Grok Build) | hosted | `0.1.1` | Enforcing hooks (input, shell, pre-fetch URL check, image/PDF scan before Read or a shell command reads them). Pages fetched by an MCP tool or `curl` are scanned: a flagged MCP result is replaced; for shell output the agent is warned. The desktop app does not report its built-in web fetch and search to plugins, so those are not checked. macOS and Linux. No MCP server. |
-| [`@agentguardsco/opencode-plugin`](./opencode) | OpenCode | hosted | `0.1.12` | Enforcing plugin (prompt, `bash`, web-content with pre-fetch URL check), + MCP server and security instructions. |
 | [`agentguards.agentguards`](./vscode) | VS Code (Marketplace), Open VSX | hosted | `0.1.1` | Not an agent plugin: checks your editor's extensions for malware and vulnerable bundled code, and connects Claude Code and Codex. Install it from the VS Code Marketplace or Open VSX. |
 
 Versions are the current release in this repo; our release checks fail if they drift from the plugin
@@ -144,7 +136,7 @@ tests or development history. Issues and security reports are welcome
 
 ## License
 
-The hosted plugins (`claude/`, `claude-directory/`, `codex/`, `cursor/`, `gemini/`, `copilot/`, `opencode/`) are source-available
+The hosted plugins (`claude/`, `claude-directory/`, `codex/`, `cursor/`) are source-available
 under the [Functional Source License 1.1, MIT Future License](https://fsl.software): free to read,
 use and modify for anything except a competing product, and each version becomes MIT two years
 after release. Everything else here is MIT. Earlier releases stay MIT.

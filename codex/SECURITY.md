@@ -28,7 +28,6 @@ the `main` branch and released via the marketplace.
 
 ## Handling of Secrets
 
-These plugins never store credentials. The AgentGuards API key is read from the
-`AGENTGUARDS_API_KEY` environment variable at runtime and is never committed,
-logged, or transmitted anywhere except to the configured AgentGuards endpoint
-over HTTPS.
+The plugins read your AgentGuards API key from the `AGENTGUARDS_API_KEY`
+environment variable, the plugin's settings or `~/.agentguards/credentials.json`,
+and send it only to the configured AgentGuards endpoint over HTTPS.
